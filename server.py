@@ -1,0 +1,915 @@
+#!/usr/bin/env python3
+"""Experimental URL-entry reverse proxy. Python 3.10+, standard library only.
+Not a fully virtualized browser. Use only for non-sensitive browsing.
+"""
+import base64
+from collections import OrderedDict, deque
+import gzip
+import hashlib
+import io
+import wave
+import html
+from html.parser import HTMLParser
+import http.client
+import http.cookiejar
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+from rate_limits import Limiter, RateLimited, client_ip
+from upstream_pool import Pool
+import cookie_bridge
+import access_diagnostics
+import http_trace
+import socket
+import ssl
+import threading
+import time
+import urllib.parse as U
+import urllib.request
+import zlib
+
+ROOT = Path(__file__).resolve().parent
+PORT = int(os.environ.get('PORT', '8081'))
+MAX_BODY = 8 * 1024 * 1024
+MAX_RESPONSE = 64 * 1024 * 1024
+LOCK = threading.RLock()
+SESSIONS = OrderedDict()
+CACHE = OrderedDict()
+CACHE_BYTES = 0
+CACHE_LIMIT = 48 * 1024 * 1024
+LOG = ROOT / 'loading-log.jsonl'
+SERVER_ID = secrets.token_urlsafe(12)
+EVENT_SEQ = 0
+LIMITER = Limiter()
+UPSTREAM_POOL = Pool()
+TLS_CONTEXT = ssl.create_default_context()
+DNS_CACHE = OrderedDict()
+DNS_LOCK = threading.Lock()
+TRUST_PROXY = os.environ.get("TRUST_PROXY_HEADERS", os.environ.get("RENDER", "false")).lower() in ("1", "true", "yes")
+
+
+def decode_link(path):
+    path=U.urlsplit(path).path
+    token=path[3:] if path.startswith('/b/') else path[1:]
+    if not token or not re.fullmatch(r'[A-Za-z0-9_-]{8,8192}={0,2}',token):return None
+    try:
+        raw=base64.b64decode(token+'='*((-len(token))%4),altchars=b'-_',validate=True).decode('utf-8')
+        if not re.match(r'^https?://', raw, re.I):
+            if re.match(r'^[A-Za-z][A-Za-z0-9+.-]*:', raw) or raw.startswith(('/', '#', '?')):
+                return None
+            raw = 'https://' + raw
+        return safe_url(raw)
+    except (ValueError,UnicodeError):return None
+
+
+def new_stats():
+    return {'started_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'http': dict(client_rx=0, client_tx=0, upstream_rx=0, upstream_tx=0, requests=0, suppressed=0),
+            'ws': dict(client_rx=0, client_tx=0, upstream_rx=0, upstream_tx=0, connections=0, active=0)}
+
+
+SERVER_STATS = new_stats()
+
+
+def account(sid, protocol, **deltas):
+    with LOCK:
+        state = SESSIONS.get(sid)
+        for stats in ([SERVER_STATS, state['stats']] if state else [SERVER_STATS]):
+            for key, amount in deltas.items():
+                stats[protocol][key] += int(amount)
+
+
+def stats_snapshot(stats):
+    result = {'started_at': stats['started_at'], 'http': dict(stats['http']), 'ws': dict(stats['ws'])}
+    h, w = result['http'], result['ws']
+    result['total'] = {
+        'upload': h['client_rx'] + w['client_rx'],
+        'download': h['client_tx'] + w['client_tx'],
+        'client_total': h['client_rx'] + w['client_rx'] + h['client_tx'] + w['client_tx'],
+        'http_total': h['client_rx'] + h['client_tx'],
+        'ws_total': w['client_rx'] + w['client_tx'],
+        'outbound_reference': h['upstream_tx'] + w['upstream_tx'] + h['client_tx'] + w['client_tx'],
+        'all_four_legs': sum(x[k] for x in (h, w) for k in ('client_rx', 'client_tx', 'upstream_rx', 'upstream_tx'))
+    }
+    return result
+
+
+class SessionExpired(ValueError):
+    pass
+
+
+def scoped(path, sid=''):
+    return ('/s/' + sid if sid else '') + path
+
+
+def strip_scope(path):
+    return re.sub(r'^/s/[A-Za-z0-9_-]{20,80}(?=/)', '', path)
+
+HOP = {'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization',
+       'proxy-authenticate', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host'}
+# Infrastructure credentials/loop markers belong to the ingress, not the target.
+INGRESS_HEADERS = {'forwarded', 'via', 'cdn-loop', 'true-client-ip', 'x-real-ip',
+                   'x-client-ip', 'x-request-id', 'x-correlation-id',
+                   'x-cloud-trace-context', 'x-amzn-trace-id',
+                   'traceparent', 'tracestate', 'baggage', 'b3'}
+INGRESS_PREFIXES = ('cf-', 'e2b-', 'x-forwarded-', 'x-envoy-', 'x-b3-',
+                    'x-vercel-', 'x-render-', 'x-railway-')
+DROP = HOP | {'content-length', 'content-encoding', 'content-security-policy',
+              'content-security-policy-report-only', 'x-frame-options', 'etag',
+              'last-modified', 'cache-control', 'expires', 'set-cookie',
+              'cross-origin-opener-policy', 'cross-origin-embedder-policy',
+              'cross-origin-resource-policy', 'clear-site-data', 'service-worker-allowed',
+              'access-control-allow-origin', 'access-control-allow-credentials', 'report-to', 'nel',
+              'permissions-policy', 'feature-policy'}
+TEXT = ('text/html', 'application/xhtml+xml', 'text/css', 'application/javascript',
+        'text/javascript', 'application/ecmascript', 'text/ecmascript')
+ASSET_RE = re.compile(r'\.(?:png|jpe?g|gif|webp|avif|ico|svg|glb|wasm|ktx2|woff2?|ttf|mp3|ogg)$', re.I)
+
+
+def accepts_gzip(header):
+    values = {}
+    for item in (header or '').lower().split(','):
+        fields = [part.strip() for part in item.split(';')]
+        if not fields[0]: continue
+        q = 1.0
+        for part in fields[1:]:
+            if part.startswith('q='):
+                try: q = float(part[2:])
+                except ValueError: q = 0
+        values[fields[0]] = q
+    return values.get('gzip', values.get('*', 0)) > 0
+
+
+def public_browser_cache(target, ct, cache_control, set_cookie=False, authorized=False):
+    """Browser-private cache only; honor upstream no-store/private directives."""
+    cc = cache_control.lower()
+    path = U.urlsplit(target).path
+    static = bool(ASSET_RE.search(path) or re.search(r'\.(?:js|css|mp4|mp3)$', path, re.I))
+    if not static or set_cookie or authorized or any(x in cc for x in ('no-store', 'private', 'no-cache')) or ('public' not in cc and U.urlsplit(target).hostname != 'cdn.minefun.io'):
+        return 'no-store'
+    age = re.search(r'(?:^|[,\s])max-age\s*=\s*(\d+)', cc)
+    if not age: return 'no-store'
+    if int(age[1]) == 0: return 'private, max-age=0, must-revalidate'
+    seconds = min(int(age[1]), 86400)
+    hashed = bool(re.search(r'-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+$', path))
+    return 'private, max-age=' + str(seconds) + (', immutable' if hashed else '')
+
+
+def optional_minefun_media(target, length=None):
+    p = U.urlsplit(target)
+    if p.hostname != 'minefun.io' or not p.path.startswith('/assets/'): return None
+    path = U.unquote(p.path)
+    if path.lower().endswith('.mp4'): return 'preview-video'
+    if path.lower().endswith('.mp3'):
+        if '/homeAmbience-' in path or (length is not None and length >= 256000): return 'background-music'
+    return None
+
+
+def silent_wav():
+    out = io.BytesIO()
+    with wave.open(out, 'wb') as w:
+        w.setnchannels(1);w.setsampwidth(2);w.setframerate(8000);w.writeframes(b'\0\0' * 80)
+    return out.getvalue()
+
+
+SILENCE = silent_wav()
+
+
+def safe_url(value):
+    if not isinstance(value, str) or len(value) > 16000 or re.search(r'[\x00-\x20\x7f\\]', value):
+        raise ValueError('Invalid URL')
+    p = U.urlsplit(value)
+    if p.scheme not in ('http', 'https') or not p.hostname or p.username or p.password:
+        raise ValueError('Only HTTP/HTTPS URLs without embedded credentials are supported')
+    host = p.hostname.encode('idna').decode('ascii').lower().rstrip('.')
+    if host == 'localhost' or host.endswith(('.localhost', '.local', '.internal', '.arpa')):
+        raise ValueError('Local and internal addresses are blocked')
+    if not re.fullmatch(r'[a-z0-9.:-]+', host):
+        raise ValueError('Invalid hostname')
+    port = p.port or (443 if p.scheme == 'https' else 80)
+    if port not in (80, 443):
+        raise ValueError('This trial supports ports 80 and 443 only')
+    authority = ('[' + host + ']') if ':' in host else host
+    if port != (443 if p.scheme == 'https' else 80):
+        authority += ':' + str(port)
+    return U.urlunsplit((p.scheme, authority, U.quote(p.path or '/', safe="/%:@!$&'()*+,;=-._~"), U.quote(p.query, safe="=&?/:;+,%@!$'()*-._~[]"), p.fragment))
+
+
+def public_ips(host, port):
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    ips = list(dict.fromkeys(info[4][0] for info in infos))
+    if not ips or any(not ipaddress.ip_address(ip).is_global or ipaddress.ip_address(ip).is_multicast for ip in ips):
+        raise ValueError('Destination resolves to a non-public address')
+    return ips
+
+
+def validated_ips(host, port):
+    # Cached addresses were validated and are still pinned on connect: never re-resolve
+    # inside socket.create_connection(hostname). A DNS change cannot redirect a lease.
+    key=(host,port);now=time.monotonic()
+    with DNS_LOCK:
+        item=DNS_CACHE.get(key)
+        if item and now-item[0]<30:
+            DNS_CACHE.move_to_end(key);return list(item[1])
+    ips=public_ips(host,port)
+    with DNS_LOCK:
+        DNS_CACHE[key]=(now,tuple(ips))
+        while len(DNS_CACHE)>256:DNS_CACHE.popitem(last=False)
+    return ips
+
+
+def dial(ips, port, timeout=25):
+    error = None
+    for ip in ips:
+        try:
+            return socket.create_connection((ip, port), timeout=timeout)
+        except OSError as e:
+            error = e
+    raise error or OSError('No public address available')
+
+
+def connection(url):
+    p = U.urlsplit(safe_url(url))
+    port = p.port or (443 if p.scheme == 'https' else 80)
+    ips = validated_ips(p.hostname, port)
+    cls = http.client.HTTPSConnection if p.scheme == 'https' else http.client.HTTPConnection
+    c = cls(p.hostname, port, timeout=25, **({'context': TLS_CONTEXT} if p.scheme == 'https' else {}))
+    # Connect to the validated address, while HTTPSConnection preserves the original SNI.
+    c._create_connection = lambda address, timeout=25, source_address=None, **kw: dial(ips, port, timeout)
+    return c
+
+
+def google_host(host):
+    return (host or '').lower() in ('google.com','www.google.com','google.co.jp','www.google.co.jp')
+
+
+def unwrap_google_link(value):
+    p=U.urlsplit(value)
+    if google_host(p.hostname) and p.path=='/url':
+        fields=U.parse_qs(p.query)
+        target=(fields.get('url') or fields.get('q') or [''])[0]
+        if target.startswith(('https://','http://')):
+            try:return safe_url(target)
+            except ValueError:pass
+    return value
+
+
+def proxify(value, base, sid=""):
+    if value and value.startswith(('/p/', '/__up/')):
+        return scoped(value, sid)
+    if not value or value.startswith(('#', 'data:', 'blob:', 'javascript:', 'mailto:', 'tel:', '/s/')):
+        return value
+    try:
+        url = safe_url(unwrap_google_link(U.urljoin(base, html.unescape(value))))
+        p = U.urlsplit(url)
+        return scoped('/p/' + p.scheme + '/' + p.netloc + p.path + ('?' + p.query if p.query else '') + ('#' + p.fragment if p.fragment else ''), sid)
+    except (ValueError, UnicodeError):
+        return value
+
+
+def unproxy(path):
+    path = strip_scope(path)
+    if not path.startswith('/p/'):
+        return None
+    bits = path.split('/', 4)
+    if len(bits) < 4:
+        raise ValueError('Invalid proxy path')
+    scheme, authority = bits[2:4]
+    rest = '/' + (bits[4] if len(bits) == 5 else '')
+    return safe_url(scheme + '://' + authority + rest)
+
+
+def clean_url(url):
+    try:
+        p = U.urlsplit(url)
+        if re.fullmatch(r'/(?:b/)?[A-Za-z0-9_-]{8,8192}={0,2}', p.path):
+            return '[encoded-url]'
+        return U.urlunsplit((p.scheme, p.netloc, re.sub(r'/s/[A-Za-z0-9_-]{20,80}/', '/s/[session]/', p.path), '', ''))
+    except ValueError:
+        return ''
+
+
+def event(sid, record):
+    global EVENT_SEQ
+    record = {'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), **record}
+    with LOCK:
+        EVENT_SEQ += 1
+        record['id'] = EVENT_SEQ
+        record = {k: re.sub(r'/s/[A-Za-z0-9_-]{20,80}/', '/s/[session]/', v) if isinstance(v, str) else v for k, v in record.items()}
+        s = SESSIONS.get(sid)
+        if s:
+            s['events'].append(record)
+        if LOG.exists() and LOG.stat().st_size > 4_000_000:
+            LOG.replace(ROOT / 'loading-log.previous.jsonl')
+        with LOG.open('a', encoding='utf-8') as f:
+            f.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+
+def css_rewrite(text, base, sid=""):
+    def sub(m):
+        q = m.group(1) or ''
+        return 'url(' + q + proxify(m.group(2).strip(), base, sid) + q + ')'
+    text = re.sub(r'url\(\s*([\'"]?)([^)\'"\s]+)\1\s*\)', sub, text, flags=re.I)
+    return re.sub(r'(@import\s+)([\'"])([^\'"]+)\2', lambda m: m[1] + m[2] + proxify(m[3], base, sid) + m[2], text, flags=re.I)
+
+
+def js_rewrite(text, base, sid=""):
+    # Module/static path references only. Keep full endpoint URLs intact for SDK parsers.
+    def literal(m):
+        if '${' in m[2]: return m[0]
+        return m[1] + proxify(m[2], base, sid) + m[1]
+    text = re.sub(r'([\'"`])(/(?:assets|libs|static|_next|build|dist)/[^\s\'"`\\]*)\1', literal, text)
+    text = re.sub(r'((?:\bfrom\s*|\bimport\s*\(?\s*))[\'"](/[^\'"\n]+)[\'"]', lambda m: m[1] + json.dumps(proxify(m[2], base, sid)), text)
+    # Preserve the previously tested MineFun compatibility adjustment.
+    if U.urlsplit(base).hostname == 'minefun.io':
+        text = text.replace('s_t=Kz===`minefun.io`||Kz.endsWith(`.minefun.io`)', 's_t=!0')
+    return text
+
+
+class Rewriter(HTMLParser):
+    URL_ATTR = {'src', 'href', 'action', 'poster', 'data-src', 'data-href', 'formaction', 'background', 'cite'}
+
+    def __init__(self, base, sid=""):
+        super().__init__(convert_charrefs=False)
+        self.base = base
+        self.sid = sid
+        self.out = []
+        self.mode = None
+        self.json_script = False
+
+    def tag(self, tag, attrs, end=False):
+        a = dict(attrs)
+        if tag == 'meta' and (a.get('http-equiv') or '').lower() in ('content-security-policy', 'content-security-policy-report-only', 'x-frame-options'):
+            return
+        if tag == 'base':
+            if a.get('href'):
+                self.base = U.urljoin(self.base, a['href'])
+            return
+        cleaned = []
+        for k, v in attrs:
+            if tag == 'iframe' and k in ('sandbox', 'csp', 'credentialless', 'allow', 'allowfullscreen'):
+                continue
+            if k in ('integrity', 'crossorigin', 'nonce', 'ping'):
+                continue
+            if v is not None:
+                if k == 'target' and v in ('_top', '_parent'):
+                    v = '_self'
+                elif k in self.URL_ATTR:
+                    v = proxify(v, self.base, self.sid)
+                elif k in ('srcset', 'imagesrcset') and not v.startswith('data:'):
+                    parts = []
+                    for candidate in v.split(','):
+                        fields = candidate.strip().split()
+                        if fields:
+                            fields[0] = proxify(fields[0], self.base, self.sid)
+                            parts.append(' '.join(fields))
+                    v = ', '.join(parts)
+                elif k == 'style':
+                    v = css_rewrite(v, self.base, self.sid)
+                elif tag == 'meta' and k == 'content' and (a.get('http-equiv') or '').lower() == 'refresh':
+                    v = re.sub(r'(?i)(url\s*=\s*)(.*)', lambda m: m[1] + proxify(m[2].strip('\'"'), self.base, self.sid), v)
+            cleaned.append(k if v is None else k + '="' + html.escape(v, quote=True) + '"')
+        if tag == 'iframe':
+            cleaned.extend(['allow="' + html.escape("fullscreen *; autoplay *; gamepad *; clipboard-write 'self'", quote=True) + '"', 'allowfullscreen'])
+        self.out.append('<' + tag + (' ' + ' '.join(cleaned) if cleaned else '') + (' />' if end else '>'))
+        if tag in ('script', 'style'):
+            self.mode = tag
+            self.json_script = tag == 'script' and any(t in (a.get('type') or '') for t in ('json', 'importmap'))
+
+    def handle_starttag(self, tag, attrs): self.tag(tag, attrs)
+    def handle_startendtag(self, tag, attrs): self.tag(tag, attrs, True)
+    def handle_endtag(self, tag):
+        self.out.append('</' + tag + '>')
+        if self.mode == tag: self.mode = None
+    def handle_data(self, text):
+        if self.mode == 'style': text = css_rewrite(text, self.base, self.sid)
+        elif self.mode == 'script' and not self.json_script: text = js_rewrite(text, self.base, self.sid)
+        self.out.append(text)
+    def handle_entityref(self, name): self.out.append('&' + name + ';')
+    def handle_charref(self, name): self.out.append('&#' + name + ';')
+    def handle_comment(self, text): self.out.append('<!--' + text + '-->')
+    def handle_decl(self, text): self.out.append('<!' + text + '>')
+
+
+def rewrite(data, ct, base, sid="", economy=True, browser_cookies=None):
+    charset = re.search(r'charset\s*=\s*[\'"]?([^;\s\'"]+)', ct, re.I)
+    try:
+        text = data.decode(charset[1] if charset else 'utf-8', errors='replace')
+    except LookupError:
+        text = data.decode('utf-8', errors='replace')
+    if 'html' in ct:
+        p = Rewriter(base, sid)
+        p.feed(text)
+        text = ''.join(p.out)
+        config_data={'url':base,'session':sid,'economy':economy}
+        if browser_cookies is not None:config_data.update(cookieBridge=True,browserCookies=browser_cookies)
+        config = json.dumps(config_data, ensure_ascii=True).replace('<', '\\u003c')
+        injection = '<script>window.__UP_CONFIG__=' + config + ';</script><script src="' + scoped('/__up/runtime.js', sid) + '"></script><script src="' + scoped('/__up/diagnostics.js', sid) + '"></script>'
+        if browser_cookies is not None:
+            bridge='<script src="'+scoped('/__up/chatgpt-cookies.js',sid)+'"></script>'
+            injection=injection.replace('<script src="'+scoped('/__up/runtime.js',sid)+'">',bridge+'<script src="'+scoped('/__up/runtime.js',sid)+'">',1)
+        if re.search(r'<head\b[^>]*>', text, re.I):
+            text = re.sub(r'(<head\b[^>]*>)', lambda m: m[0] + injection, text, count=1, flags=re.I)
+        else:
+            m = re.match(r'\s*<!doctype[^>]*>', text, re.I)
+            pos = m.end() if m else 0
+            text = text[:pos] + injection + text[pos:]
+    elif 'css' in ct:
+        text = css_rewrite(text, base, sid)
+    else:
+        text = js_rewrite(text, base, sid)
+    return text.encode('utf-8')
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 256
+    daemon_threads = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    server_version = 'SitePort/0.1'
+
+    def log_message(self, fmt, *args):
+        # Do not put query strings, cookies or authorization values in stdout.
+        pass
+
+    def reply(self, status, data=b'', ct='text/plain; charset=utf-8', headers=(), cache='no-store'):
+        extra = list(headers)
+        etag = None
+        if status == 200 and cache != 'no-store':
+            etag = 'W/"sp2-' + hashlib.sha256(data).hexdigest()[:24] + '"'
+            if etag in [part.strip() for part in self.headers.get('If-None-Match', '').split(',')]:
+                status, data = 304, b''
+        compressible = ct.lower().startswith(('text/', 'application/javascript', 'application/json', 'application/xml', 'image/svg+xml', 'application/wasm'))
+        if status not in (204, 304) and len(data) >= 1024 and compressible and accepts_gzip(self.headers.get('Accept-Encoding')) and not self.headers.get('Range') and status != 206:
+            zipped = gzip.compress(data, compresslevel=5, mtime=0)
+            if len(zipped) < len(data):
+                data = zipped
+                extra.append(('Content-Encoding', 'gzip'))
+        if compressible:
+            extra.append(('Vary', 'Accept-Encoding'))
+        if etag: extra.append(('ETag', etag))
+        if getattr(self, '_meter_response', False):
+            if self.command != 'HEAD' and 200 <= status < 300 and ct.lower().startswith(('text/html', 'application/xhtml+xml')) and getattr(self, '_is_page_navigation', False):
+                LIMITER.page(self.rate_key)
+            LIMITER.reserve(self.rate_key, len(data) if self.command != 'HEAD' else 0)
+        self.last_status = status
+        self.send_response(status)
+        self.send_header('Content-Type', ct)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', cache)
+        self.send_header('Connection', 'close')
+        for k, v in extra: self.send_header(k, v)
+        self.end_headers()
+        sent = 0
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+            sent = len(data)
+            if getattr(self, '_meter_response', False):
+                account(self.sid, 'http', client_tx=sent)
+        self.close_connection = True
+        return sent
+
+    def suppress(self, target, reason):
+        account(self.sid, 'http', suppressed=1)
+        audio = reason == 'background-music'
+        sent = self.reply(200 if audio else 204, SILENCE if audio else b'', 'audio/wav' if audio else 'text/plain')
+        event(self.sid, {'kind': 'economy-skip', 'url': clean_url(target), 'status': 200 if audio else 204,
+                         'bytes': sent, 'message': reason + ' omitted; economy mode ON'})
+
+    def session(self):
+        self.original_path = self.path
+        match = re.match(r'^/s/([A-Za-z0-9_-]{20,80})(/.*|$)', self.path)
+        explicit = match[1] if match else self.headers.get('X-Up-Session')
+        if match:
+            self.path = match[2] or '/'
+        cookie = SimpleCookie()
+        try: cookie.load(self.headers.get('Cookie', ''))
+        except Exception: pass
+        sid = explicit or (cookie['__up_session'].value if '__up_session' in cookie else None)
+        # Also correlate root-relative resources if the browser supplies a scoped Referer.
+        if not sid:
+            refmatch = re.search(r'/s/([A-Za-z0-9_-]{20,80})/', self.headers.get('Referer', ''))
+            if refmatch: sid = refmatch[1]
+        with LOCK:
+            if explicit and sid not in SESSIONS:
+                raise SessionExpired('Session expired after a restart. Reload the proxy home page.')
+            if sid not in SESSIONS:
+                sid = secrets.token_urlsafe(24)
+                SESSIONS[sid] = {'jar': http.cookiejar.CookieJar(), 'lock': threading.RLock(),
+                                 'events': deque(maxlen=2500), 'last': None, 'stats': new_stats(), 'economy': True}
+            SESSIONS.move_to_end(sid)
+            while len(SESSIONS) > 128:
+                candidate = next((k for k, state in SESSIONS.items() if not state['stats']['ws']['active'] and k != sid), None)
+                if candidate is None: break
+                del SESSIONS[candidate]
+            self.sid, self.state = sid, SESSIONS[sid]
+
+    def target(self):
+        target = unproxy(self.path)
+        if target: return target
+        # Root-relative requests generated by scripts can retain a proxied Referer.
+        ref = self.headers.get('Referer', '')
+        try: base = unproxy(U.urlsplit(ref).path + ('?' + U.urlsplit(ref).query if U.urlsplit(ref).query else ''))
+        except ValueError: base = None
+        if not base: raise ValueError('Use the URL bar on the home page')
+        return safe_url(U.urljoin(base, self.path))
+
+    def home(self, initial=''):
+        text=(ROOT / 'index.html').read_text(encoding='utf-8')
+        text=text.replace('__SITEPORT_SESSION_JSON__',json.dumps(self.sid)).replace('__SITEPORT_INITIAL_URL_JSON__',json.dumps(initial,ensure_ascii=True).replace('<','\\u003c'))
+        self.reply(200,text.encode('utf-8'),'text/html; charset=utf-8',[('Set-Cookie','__up_session='+self.sid+'; Path=/; HttpOnly; SameSite=Lax')])
+
+    def handle_request(self):
+        self.rate_key=client_ip(self.client_address[0],self.headers.get('X-Forwarded-For',''),TRUST_PROXY)
+        self.session()
+        path = U.urlsplit(self.path).path
+        if path == '/':
+            self.home()
+            return
+        initial=decode_link(self.path)
+        if initial:
+            self.home(initial)
+            return
+        if path == '/siteport-cache-sw.js':
+            self.reply(200, (ROOT / 'cache-sw.js').read_bytes(), 'text/javascript; charset=utf-8', [('Service-Worker-Allowed', '/')])
+            return
+        if path in ('/__up/runtime.js', '/__up/diagnostics.js', '/__up/app.js', '/__up/chatgpt-cookies.js'):
+            self.reply(200, (ROOT / path.rsplit('/', 1)[-1]).read_bytes(), 'text/javascript; charset=utf-8')
+            return
+        if path == '/__up/events' and self.command == 'POST':
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 262144: raise ValueError('Invalid log size')
+            batch = json.loads(self.rfile.read(length))
+            if not isinstance(batch, list) or len(batch) > 100: raise ValueError('Invalid log batch')
+            allowed = {'time', 'session', 'kind', 'url', 'status', 'ms', 'bytes', 'type', 'method', 'message', 'line', 'column', 'stack', 'tag', 'client_event_id'}
+            for e in batch:
+                if isinstance(e, dict):
+                    e = {k: (v[:2500] if isinstance(v, str) else v) for k, v in e.items() if k in allowed and isinstance(v, (str, int, float, bool, type(None)))}
+                    if 'url' in e: e['url'] = clean_url(e['url'])
+                    event(self.sid, e)
+            self.reply(204)
+            return
+        if path == '/__up/settings' and self.command == 'POST':
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 1024: raise ValueError('Invalid settings body')
+            settings = json.loads(self.rfile.read(length))
+            if not isinstance(settings, dict) or not isinstance(settings.get('economy'), bool): raise ValueError('economy must be a boolean')
+            self.state['economy'] = settings['economy']
+            self.reply(200, json.dumps({'economy': self.state['economy']}).encode(), 'application/json')
+            return
+        if path == '/__up/state':
+            since = max(0, int(U.parse_qs(U.urlsplit(self.path).query).get('since', ['0'])[0]))
+            with LOCK:
+                entries = [e for e in self.state['events'] if e['id'] > since][:300]
+                cursor = entries[-1]['id'] if entries else since
+                payload = {'limits': LIMITER.snapshot(self.rate_key), 'settings': {'economy': self.state.get('economy', True)}, 'server_id': SERVER_ID, 'cursor': cursor, 'events': entries,
+                           'stats': stats_snapshot(self.state['stats']), 'server_stats': stats_snapshot(SERVER_STATS)}
+            self.reply(200, json.dumps(payload, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+            return
+        if path == '/__up/logs':
+            with LOCK: data = list(self.state['events'])
+            self.reply(200, json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+            return
+        if path.startswith('/__up/'):
+            self.reply(404, b'Not found')
+            return
+        self._meter_response = True
+        target = unwrap_google_link(self.target())
+        dest=self.headers.get('Sec-Fetch-Dest','')
+        refpath=U.urlsplit(self.headers.get('Referer','')).path
+        try: ref_is_page=bool(unproxy(refpath))
+        except ValueError: ref_is_page=False
+        self._is_page_navigation=(dest=='document' or (dest=='iframe' and (not ref_is_page or U.urlsplit(target).hostname=='minefun.io')) or (not dest and not self.headers.get('Sec-Fetch-Mode')))
+        LIMITER.check(self.rate_key)
+        if self._is_page_navigation and dest in ('document','iframe'):
+            LIMITER.check_page(self.rate_key)
+        if U.urlsplit(target).netloc.lower() == self.headers.get('Host', '').lower():
+            raise ValueError('Proxy loops are blocked')
+        if self.headers.get('Upgrade', '').lower() == 'websocket':
+            self._meter_response = False
+            self.websocket(target)
+            return
+        self.proxy(target)
+
+    def browser_cookies(self,target):
+        doc=cookie_bridge.document_url(target,self.headers.get('X-Up-Document',''))
+        with self.state['lock']:
+            return cookie_bridge.readable(self.state['jar'],doc)
+
+    def upstream_headers(self, target):
+        headers = {}
+        connection_fields = {part.strip().lower() for value in self.headers.get_all('Connection', []) for part in value.split(',')}
+        for k, v in self.headers.items():
+            lk = k.lower()
+            if lk in HOP | INGRESS_HEADERS | connection_fields | {'cookie', 'authorization', 'content-length', 'accept-encoding', 'if-none-match', 'if-modified-since', 'origin', 'referer'} or lk.startswith(INGRESS_PREFIXES + ('x-up-', 'x-siteport-', 'sec-fetch-')):
+                continue
+            # Header field names are case-insensitive. HTTP/2-facing gateways often
+            # deliver lowercase names. Normalize before defaults/cache Vary lookup:
+            # otherwise user-agent + User-Agent could both be sent upstream.
+            headers[k.title()] = v
+        headers['Accept-Encoding'] = 'identity' if self.headers.get('Range') else 'gzip, deflate'
+        headers.setdefault('User-Agent', 'Mozilla/5.0')
+        if self.headers.get('X-Up-Authorization'):
+            headers['Authorization'] = self.headers['X-Up-Authorization']
+        if self.headers.get('Origin'):
+            ref = self.headers.get('X-Up-Origin')
+            try:
+                ref = safe_url(ref) if ref else None
+            except ValueError:
+                ref = None
+            if not ref:
+                # Forms/EventSource do not go through the fetch/XHR origin bridge.
+                # Their actual source can differ from the request target.
+                try:
+                    ref = unproxy(U.urlsplit(self.headers.get('Referer', '')).path)
+                except ValueError:
+                    ref = None
+            if self.headers.get('Origin') == 'null':
+                headers['Origin'] = 'null'
+            else:
+                p = U.urlsplit(ref or target)
+                headers['Origin'] = p.scheme + '://' + p.netloc
+        try:
+            ref = U.urlsplit(self.headers.get('Referer', ''))
+            original = unproxy(ref.path)
+            if original: headers['Referer'] = original
+        except ValueError: pass
+        req = urllib.request.Request(target)
+        with self.state['lock']:
+            if self.headers.get('X-Up-Cookie-Bridge')=='1':
+                doc=cookie_bridge.document_url(target,self.headers.get('X-Up-Document',''))
+                cookie_bridge.apply(self.state['jar'],doc,self.headers.get('X-Up-Browser-Cookies',''))
+            self.state['jar'].add_cookie_header(req)
+        if req.has_header('Cookie'): headers['Cookie'] = req.get_header('Cookie')
+        return headers, req
+
+    def proxy(self, target):
+        global CACHE_BYTES
+        start = time.monotonic()
+        account(self.sid, 'http', requests=1)
+        event(self.sid, {'kind': 'proxy-request', 'method': self.command, 'url': clean_url(target), 'status': 'pending'})
+        reason = optional_minefun_media(target) if self.command in ('GET', 'HEAD') and self.state.get('economy', True) else None
+        if reason:
+            self.suppress(target, reason)
+            return
+        p = U.urlsplit(target)
+        headers, cookie_req = self.upstream_headers(target)
+        cacheable = self.command == 'GET' and self.headers.get('X-Up-Cookie-Bridge')!='1' and bool(ASSET_RE.search(p.path)) and not any(k.lower() in ('authorization', 'cookie', 'range') for k in headers)
+        if cacheable:
+            cache_key = (target, headers.get('Accept', ''), headers.get('Accept-Language', ''))
+            with LOCK:
+                item = CACHE.get(cache_key)
+                if item and item[0] < time.time():
+                    CACHE_BYTES -= len(CACHE.pop(cache_key)[3])
+                    item = None
+                if item: CACHE.move_to_end(cache_key)
+            if item:
+                _, ct, extra, data = item
+                sent = self.reply(200, data, ct, extra, cache='private, max-age=600' + (', immutable' if re.search(r'-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+$', p.path) else ''))
+                event(self.sid, {'kind': 'cache-hit', 'url': clean_url(target), 'status': self.last_status, 'bytes': sent})
+                return
+        length = int(self.headers.get('Content-Length', '0'))
+        if length < 0 or length > MAX_BODY: raise ValueError('Request body exceeds 8 MB')
+        if self.headers.get('Transfer-Encoding'): raise ValueError('Chunked uploads are not supported')
+        body = self.rfile.read(length) if length else None
+        account(self.sid, 'http', client_rx=len(body or b''))
+        trace_id = secrets.token_hex(8) if http_trace.enabled(self.command, target) else None
+        if trace_id:
+            event(self.sid, {'kind': 'http-trace-request', 'url': clean_url(target), 'trace_id': trace_id,
+                             'message': '入口通信の受信/送信ヘッダー（秘密値は伏せ字、本文なし）',
+                             **http_trace.request(self.command, target, self.headers.items(), headers, body)})
+        pool_key=(self.sid,p.scheme,p.netloc)
+        pool_eligible=self.command in ('GET','HEAD') and not body
+        c,reused=UPSTREAM_POOL.acquire(pool_key,lambda:connection(target)) if pool_eligible else (connection(target),False)
+        reusable=False
+        timings={'prepare':round((time.monotonic()-start)*1000)}
+        try:
+            LIMITER.reserve(self.rate_key, len(body or b''))
+            phase=time.monotonic()
+            try:
+                c.request(self.command, U.urlunsplit(('', '', p.path or '/', p.query, '')), body, headers)
+                account(self.sid, 'http', upstream_tx=len(body or b''))
+                r = c.getresponse()
+            except (OSError,http.client.HTTPException):
+                # Idle keep-alive sockets can have closed remotely. Retry ONLY bodyless
+                # idempotent reads, never login/matchmaking POSTs.
+                if not reused or self.command not in ('GET','HEAD') or body:raise
+                c.close();c=connection(target);reused=False
+                c.request(self.command,U.urlunsplit(('', '', p.path or '/', p.query, '')),None,headers)
+                r=c.getresponse()
+            timings['upstream_headers']=round((time.monotonic()-phase)*1000)
+            # CookieJar applies upstream domain/path/expiry rules, per browsing session.
+            with self.state['lock']:
+                self.state['jar'].extract_cookies(r, cookie_req)
+            ct = r.getheader('Content-Type', 'application/octet-stream')
+            if google_host(p.hostname) and p.path.startswith('/sorry'):
+                event(self.sid,{'kind':'google-challenge','url':clean_url(target),'status':r.status,'message':'Google側の確認画面です。ネットワーク/IPの判定であり、iframe制限の解除だけでは解決しません。確認を自動回避する機能はありません。'})
+            if ct.lower().startswith('text/event-stream'):
+                stream_encoding=r.getheader('Content-Encoding','').lower()
+                if stream_encoding not in ('','identity','gzip','deflate'):raise ValueError('Unsupported stream compression')
+                self.send_response(r.status)
+                self.send_header('Content-Type', ct)
+                if stream_encoding not in ('','identity'):self.send_header('Content-Encoding',stream_encoding)
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Connection', 'close')
+                if cookie_bridge.enabled(target) and self.headers.get('X-Up-Cookie-Bridge')=='1':
+                    self.send_header('X-SitePort-Browser-Cookies',cookie_bridge.encode(self.browser_cookies(target)))
+                self.end_headers()
+                self.close_connection = True
+                event(self.sid, {'kind': 'sse-open', 'url': clean_url(target), 'status': r.status})
+                until = time.monotonic() + 600
+                while time.monotonic() < until:
+                    chunk = r.read1(8192)
+                    if not chunk: break
+                    account(self.sid, 'http', upstream_rx=len(chunk))
+                    try: LIMITER.reserve(self.rate_key,len(chunk))
+                    except RateLimited: break
+                    self.wfile.write(chunk)
+                    account(self.sid, 'http', client_tx=len(chunk))
+                    self.wfile.flush()
+                return
+            content_length = r.getheader('Content-Length')
+            reason = optional_minefun_media(target, int(content_length) if content_length else None) if self.command in ('GET', 'HEAD') and self.state.get('economy', True) else None
+            if reason:
+                self.suppress(target, reason)
+                return
+            if content_length and int(content_length) > MAX_RESPONSE and self.command != 'HEAD':
+                raise ValueError('Response exceeds this trial’s 64 MB per-request limit')
+            phase=time.monotonic()
+            data = r.read(MAX_RESPONSE + 1)
+            reusable=not getattr(r,'will_close',True) and len(data)<=MAX_RESPONSE and getattr(r,'isclosed',lambda:True)()
+            timings['read']=round((time.monotonic()-phase)*1000)
+            account(self.sid, 'http', upstream_rx=len(data))
+            if len(data) > MAX_RESPONSE: raise ValueError('Response exceeds 64 MB')
+            encoding = r.getheader('Content-Encoding', '').lower()
+            if encoding in ('gzip', 'deflate'):
+                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS if encoding == 'gzip' else zlib.MAX_WBITS)
+                data = decoder.decompress(data, MAX_RESPONSE + 1)
+            elif encoding not in ('', 'identity'): raise ValueError('Unsupported upstream compression: ' + encoding)
+            if len(data) > MAX_RESPONSE: raise ValueError('Decoded response exceeds 64 MB')
+            if trace_id:
+                event(self.sid, {'kind': 'http-trace-response', 'url': clean_url(target), 'trace_id': trace_id,
+                                 'message': '配信元の応答（書換前）。本文抜粋は入口エラーHTMLの表示テキストのみ。',
+                                 **http_trace.response(r, data, ct, c)})
+            if access_diagnostics.enabled(target):
+                denial = access_diagnostics.classify(r.status, r.getheaders(), data, headers)
+                if denial:
+                    event(self.sid, {'kind': 'upstream-denial', 'url': clean_url(target),
+                                     'status': r.status, **denial})
+            phase=time.monotonic()
+            transformed = ct.lower().startswith(TEXT)
+            if transformed and self.command != 'HEAD':
+                data = rewrite(data, ct, target, self.sid, self.state.get('economy', True), self.browser_cookies(target) if cookie_bridge.enabled(target) and 'html' in ct.lower() else None)
+                ct = ct.split(';')[0] + '; charset=utf-8'
+            timings['rewrite']=round((time.monotonic()-phase)*1000)
+            extra = []
+            for k, v in r.getheaders():
+                if k.lower() in DROP | {'content-type', 'referrer-policy', 'accept-ranges', 'content-md5', 'digest'}: continue
+                if k.lower() == 'location': v = proxify(v, target, self.sid)
+                extra.append((k, v))
+            extra.append(('Referrer-Policy', 'same-origin'))
+            mirror_cookies=cookie_bridge.enabled(target) and self.headers.get('X-Up-Cookie-Bridge')=='1'
+            if mirror_cookies:
+                extra.append(('X-SitePort-Browser-Cookies',cookie_bridge.encode(self.browser_cookies(target))))
+            cc = r.getheader('Cache-Control', '').lower()
+            can_store = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie'))) != 'no-store' and bool(re.search(r'max-age\s*=\s*(?:[6-9]\d{2}|[1-9]\d{3,})', cc)) and not transformed and cacheable and r.status == 200 and not r.getheader('Set-Cookie') and not any(x in cc for x in ('no-store', 'private', 'no-cache')) and all(x.strip().lower() in ('', 'accept', 'accept-language', 'accept-encoding') for x in r.getheader('Vary', '').split(',')) and len(data) < 4 * 1024 * 1024
+            if can_store:
+                with LOCK:
+                    old = CACHE.pop(cache_key, None)
+                    if old: CACHE_BYTES -= len(old[3])
+                    CACHE[cache_key] = (time.time() + 600, ct, extra, data)
+                    CACHE_BYTES += len(data)
+                    while CACHE_BYTES > CACHE_LIMIT:
+                        _, old = CACHE.popitem(last=False)
+                        CACHE_BYTES -= len(old[3])
+            if self.headers.get('Sec-Fetch-Dest') in ('document', 'iframe'):
+                self.state['last'] = target
+            browser_cache = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie')), any(k.lower() in ('authorization', 'cookie') for k in headers)) if r.status == 200 else 'no-store'
+            if mirror_cookies:browser_cache='no-store'
+            phase=time.monotonic()
+            sent = self.reply(r.status, data, ct, extra, cache=browser_cache)
+            timings['encode_send']=round((time.monotonic()-phase)*1000)
+            event(self.sid, {'kind': 'proxy-http', 'method': self.command, 'url': clean_url(target), 'status': self.last_status, 'type': ct, 'ms': round((time.monotonic()-start)*1000), 'bytes': sent, 'decoded_bytes': len(data), 'timings_ms': timings, 'upstream_reused': reused, **({'request_profile': access_diagnostics.profile(headers)} if access_diagnostics.enabled(target) else {})})
+        finally:
+            UPSTREAM_POOL.release(pool_key,c,reusable and pool_eligible)
+
+    def websocket(self, target):
+        ws_start=time.monotonic()
+        p = U.urlsplit(target)
+        port = p.port or (443 if p.scheme == 'https' else 80)
+        s = dial(validated_ips(p.hostname, port), port)
+        if p.scheme == 'https':
+            s = TLS_CONTEXT.wrap_socket(s, server_hostname=p.hostname)
+        headers, _ = self.upstream_headers(target)
+        for k in list(headers):
+            if k.lower().startswith('sec-websocket-'): del headers[k]
+        headers.update({'Host': p.netloc, 'Connection': 'Upgrade', 'Upgrade': 'websocket'})
+        for k, v in self.headers.items():
+            if k.lower().startswith('sec-websocket-'): headers[k] = v
+        request = 'GET ' + U.urlunsplit(('', '', p.path or '/', p.query, '')) + ' HTTP/1.1\r\n'
+        request += ''.join(k + ': ' + v + '\r\n' for k, v in headers.items()) + '\r\n'
+        active = False
+        started = time.monotonic()
+        transferred = {'upload': 0, 'download': 0}
+        transfer_lock = threading.Lock()
+        last_report = [started]
+
+        def traffic(direction, size):
+            with transfer_lock:
+                transferred[direction] += size
+                if time.monotonic() - last_report[0] >= 2:
+                    event(self.sid, {'kind': 'ws-traffic', 'url': clean_url(target), 'bytes': transferred['upload'] + transferred['download'],
+                                     'message': 'upload=' + str(transferred['upload']) + ' B; download=' + str(transferred['download']) + ' B'})
+                    last_report[0] = time.monotonic()
+
+        try:
+            s.sendall(request.encode('latin-1'))
+            response = b''
+            while b'\r\n\r\n' not in response:
+                chunk = s.recv(4096)
+                if not chunk: raise OSError('Upstream closed during upgrade')
+                response += chunk
+                if len(response) > 65536: raise ValueError('Oversized upgrade response')
+            first = response.split(b'\r\n', 1)[0].decode(errors='replace')
+            event(self.sid, {'kind': 'ws-handshake', 'url': clean_url(target), 'status': first, 'ms': round((time.monotonic()-ws_start)*1000)})
+            tail = response.partition(b'\r\n\r\n')[2]
+            LIMITER.reserve(self.rate_key,len(tail))
+            self.wfile.write(response)
+            self.wfile.flush()
+            if b' 101 ' not in response.split(b'\r\n', 1)[0]: return
+            active = True
+            account(self.sid, 'ws', connections=1, active=1)
+            tail = response.partition(b'\r\n\r\n')[2]
+            if tail:
+                account(self.sid, 'ws', upstream_rx=len(tail), client_tx=len(tail))
+                traffic('download', len(tail))
+            s.settimeout(None)
+
+            def pump(a, b, incoming, outgoing, direction):
+                try:
+                    while True:
+                        LIMITER.check(self.rate_key)
+                        if not (isinstance(a, ssl.SSLSocket) and a.pending()) and not select.select([a], [], [], 1)[0]:continue
+                        chunk = a.recv(65536)
+                        if not chunk: break
+                        account(self.sid, 'ws', **{incoming: len(chunk)})
+                        LIMITER.reserve(self.rate_key,len(chunk))
+                        b.sendall(chunk)
+                        account(self.sid, 'ws', **{outgoing: len(chunk)})
+                        traffic(direction, len(chunk))
+                except (OSError, RateLimited): pass
+                try: b.shutdown(socket.SHUT_WR)
+                except OSError: pass
+
+            t = threading.Thread(target=pump, args=(self.connection, s, 'client_rx', 'upstream_tx', 'upload'), daemon=True)
+            t.start()
+            pump(s, self.connection, 'upstream_rx', 'client_tx', 'download')
+            try: self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            t.join(timeout=2)
+        finally:
+            s.close()
+            if active:
+                account(self.sid, 'ws', active=-1)
+                event(self.sid, {'kind': 'ws-summary', 'url': clean_url(target), 'bytes': sum(transferred.values()),
+                                 'ms': round((time.monotonic() - started) * 1000),
+                                 'message': 'upload=' + str(transferred['upload']) + ' B; download=' + str(transferred['download']) + ' B'})
+            self.close_connection = True
+
+    def dispatch(self):
+        try:
+            self.handle_request()
+        except RateLimited as e:
+            if hasattr(self,'sid'):event(self.sid,{'kind':'rate-limit','status':429,'message':e.reason+'; retry in '+str(e.retry)+' seconds'})
+            self._meter_response=False
+            message=('ページ表示は直近60秒で5回までです。' if e.reason=='navigation' else 'HTTP＋WSSの送信量が直近60秒の50 MB枠を使い切ったか、応答を枠内に収められません。')
+            self.reply(429,(message+' 約'+str(e.retry)+'秒後に再度お試しください。').encode('utf-8'), 'text/plain; charset=utf-8', [('Retry-After',str(e.retry)),('X-SitePort-Limit',e.reason)])
+        except SessionExpired as e:
+            self.reply(410, str(e).encode())
+        except (ValueError, UnicodeError) as e:
+            if hasattr(self, 'sid'):
+                event(self.sid, {'kind': 'request-error', 'url': clean_url(self.path), 'status': 400, 'message': str(e)[:250]})
+            self.reply(400, ('SitePort: ' + str(e)).encode())
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as e:
+            if hasattr(self, 'sid'):
+                event(self.sid, {'kind': 'proxy-error', 'url': clean_url(self.path), 'message': type(e).__name__ + ': ' + str(e)[:250]})
+            try: self.reply(502, ('SitePort upstream error: ' + type(e).__name__ + ': ' + str(e)[:250]).encode())
+            except OSError: pass
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = dispatch
+
+
+if __name__ == '__main__':
+    print('SitePort experimental reverse proxy on 0.0.0.0:' + str(PORT), flush=True)
+    print('Public HTTP/HTTPS destinations only; no account-safety or universal-compatibility guarantee.', flush=True)
+    Server(('0.0.0.0', PORT), Handler).serve_forever()
