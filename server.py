@@ -524,6 +524,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def home(self, initial=''):
         text=(ROOT / 'index.html').read_text(encoding='utf-8')
+        if initial:
+            text=text.replace('<html lang="ja">', '<html lang="ja" class="direct-view">', 1)
         text=text.replace('__SITEPORT_SESSION_JSON__',json.dumps(self.sid)).replace('__SITEPORT_INITIAL_URL_JSON__',json.dumps(initial,ensure_ascii=True).replace('<','\\u003c'))
         self.reply(200,text.encode('utf-8'),'text/html; charset=utf-8',[('Set-Cookie','__up_session='+self.sid+'; Path=/; HttpOnly; SameSite=Lax')])
 

@@ -11,6 +11,11 @@ body.game-full #page{width:100%;height:100%;flex:1}
 body.game-full #exitFullscreen{display:block}body.game-full #toast{z-index:110}
 #exitFullscreen:hover,#exitFullscreen:focus-visible{opacity:1}
 @media(max-width:760px){#fullscreen{font-size:11px;padding:9px 7px}}
+/* Base64 entry: site-only viewport, including before app.js starts. */
+html.direct-view,html.direct-view body{margin:0;width:100%;height:100%;overflow:hidden}
+html.direct-view body>header,html.direct-view .statusline,html.direct-view #trafficbar,html.direct-view #logs,html.direct-view #home,html.direct-view #exitFullscreen,html.direct-view #toast,html.direct-view dialog{display:none!important}
+html.direct-view #workspace{position:fixed!important;inset:0!important;width:100%!important;height:100%!important;height:100dvh!important;margin:0!important;padding:0!important;background:#fff}
+html.direct-view #page{position:absolute;inset:0;width:100%!important;height:100%!important;border:0;min-width:0}
 </style></head><body>
 <header><div class="brand"><span class="mark">↗</span>SitePort <span class="tag">EXPERIMENTAL</span></div><form id="address"><input id="url" aria-label="開くサイトのURL" placeholder="https://example.com — 開きたいURLを入力" autocomplete="off" spellcheck="false"><button class="primary" type="submit">開く ↗</button></form><div class="toolbar"><button id="homebtn" title="ホーム">⌂</button><button id="reload" title="再読み込み">↻</button><button id="standalone" disabled title="iframeを使わず、プロキシ経由で別タブ表示">単独表示 ↗</button><button id="linkbtn" title="Base64形式のプロキシURLを表示">URL</button><button id="fullscreen" disabled title="ゲームを全画面表示" aria-label="ゲームを全画面表示">⛶ 全画面</button><button id="logbtn">ログ <span id="count">0</span></button></div></header>
 <div class="statusline"><span class="dot"></span><span id="status">準備完了 · URLを入力してください</span><button id="economy" style="margin-left:auto;font-size:11px;padding:3px 8px" title="MineFunの動画・大きなBGMを省略。切替後はページを再読込してください">節約 ON</button></div>
