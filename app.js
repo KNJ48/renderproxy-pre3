@@ -42,6 +42,7 @@ document.addEventListener('keydown',fullEscape);
 $('page').addEventListener('load',()=>{try{$('page').contentDocument?.addEventListener('keydown',fullEscape);}catch{}});
 async function open(value){let u;try{value=value.trim();if(!/^https?:\/\//i.test(value))value='https://'+value;u=new URL(value);if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw 0;}catch{toast('HTTP/HTTPSのURLを入力してください');return;}
  await cacheReady;
+ const sequence=await prepareLoadMeter(u.href);if(sequence===null||sequence!==loadSequence)return;
  current=u.href;applyBrowserLedger(readBrowserLedger());renderSiteMeter();$('fullscreen').disabled=false;$('standalone').disabled=false;$('url').value=current;$('home').hidden=true;$('page').hidden=false;$('status').textContent='読み込み中 · '+current;
  if(innerWidth>760)$('logs').hidden=false;
  $('page').src=scope+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash;
@@ -69,14 +70,15 @@ $('linkbtn').onclick=()=>{
 };
 $('linkClose').onclick=()=>$('linkDialog').close();
 $('address').onsubmit=e=>{e.preventDefault();open($('url').value);};document.querySelectorAll('[data-url]').forEach(b=>b.onclick=()=>open(b.dataset.url));
-$('homebtn').onclick=()=>{leaveFullscreen();$('fullscreen').disabled=true;$('standalone').disabled=true;$('page').src='about:blank';$('page').hidden=true;$('home').hidden=false;current='';siteStats=null;renderSiteMeter();$('status').textContent='準備完了 · URLを入力してください';};
-$('reload').onclick=()=>{if(!current)return;try{$('page').contentWindow.location.reload();}catch{open(current);}};
+$('homebtn').onclick=()=>{leaveFullscreen();$('fullscreen').disabled=true;$('standalone').disabled=true;$('page').src='about:blank';$('page').hidden=true;$('home').hidden=false;current='';loadSequence++;loadVisit=null;siteStats=null;renderSiteMeter();$('status').textContent='準備完了 · URLを入力してください';};
+$('reload').onclick=async()=>{if(!current)return;const target=current,sequence=await prepareLoadMeter(target);if(sequence===null||sequence!==loadSequence)return;try{$('page').contentWindow.location.reload();}catch{open(target);}};
 $('page').addEventListener('load',()=>{if(current)$('status').textContent='ページ応答あり · '+current;poll();});
 $('logbtn').onclick=()=>{$('logs').hidden=!$('logs').hidden;render();poll();};$('closelog').onclick=()=>$('logs').hidden=true;$('filter').oninput=render;$('refreshlog').onclick=()=>poll();
 window.addEventListener('message',e=>{
  if(e.origin!==location.origin||e.source!==$('page').contentWindow)return;
  if(e.data?.type==='siteport:log'){add(e.data.event);scheduleRender();return;}
  if(e.data?.type!=='siteport:page')return;
+ if(loadVisit?.status==='preparing')return;
  try{const u=new URL(e.data.url);if(!['http:','https:'].includes(u.protocol))return;current=u.href;applyBrowserLedger(readBrowserLedger());renderSiteMeter();$('url').value=current;$('status').textContent=(e.data.title||'ページ応答あり')+' · '+u.hostname;}catch{}
 });
 let scheduled=false;
@@ -141,14 +143,11 @@ async function browserSourceKey(server){
 }
 function applyBrowserLedger(ledger){
  stats=localMeterSnapshot(ledger);
- const origin=currentOrigin();siteStats=origin?{origin,scope:'browser-local-destination-origin',stats:localMeterSnapshot(ledger,origin)}:null;
 }
 async function updateBrowserLedger(data){
  const source=await browserSourceKey(data.server_id),work=()=>{
   const ledger=readBrowserLedger(),row=ledger.sources[source]||(ledger.sources[source]={stats:blankMeter(),sites:{}});
   mergeMeterSnapshot(row.stats,data.stats);
-  const site=data.session_site_meter;
-  if(site?.origin&&site.stats){const target=row.sites[site.origin]||(row.sites[site.origin]=blankMeter());mergeMeterSnapshot(target,site.stats);}
   currentWsActive=Number(data.stats.ws?.active)||0;
   browserLedgerMemory=ledger;
   if(meterStorageMode==='localStorage')try{localStorage.setItem(browserMeterKey,JSON.stringify(ledger));}catch{meterStorageMode='memory';storageWarning();}
@@ -161,10 +160,46 @@ window.addEventListener('storage',event=>{if(event.key===browserMeterKey&&event.
 applyBrowserLedger(readBrowserLedger());
 meters();
 
+// One display/load interval, independent of the persistent browser ledger.
+let loadSequence=0,loadVisit=null;
+async function prepareLoadMeter(value){
+ const sequence=++loadSequence,started=new Date().toISOString();
+ current=value;loadVisit={sequence,started_at:started,status:'preparing'};
+ siteStats={origin:currentOrigin(),scope:'current-display-session-delta',status:'preparing',stats:null};renderSiteMeter();
+ const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),6500);
+ try{
+  const response=await fetch(scope+'/__up/state?since='+cursor,{cache:'no-store',signal:abort.signal});
+  if(!response.ok)throw Error('baseline HTTP '+response.status);
+  const data=await response.json();if(!data.stats?.http||!data.stats?.ws||!data.server_id)throw Error('baseline format');
+  if(sequence!==loadSequence)return null;
+  const baseline=blankMeter(started);mergeMeterSnapshot(baseline,data.stats);
+  const observed=blankMeter(started);mergeMeterSnapshot(observed,baseline);
+  loadVisit={sequence,started_at:started,status:'ready',server:data.server_id,baseline,observed};
+  await updateBrowserLedger(data);
+  if(sequence!==loadSequence)return null;
+  updateLoadMeter(data);renderSiteMeter();return sequence;
+ }catch(error){
+  if(sequence!==loadSequence)return null;
+  loadVisit.status='error';siteStats={origin:currentOrigin(),scope:'current-display-session-delta',status:'error',error:'計測の開始値を取得できませんでした',stats:null};renderSiteMeter();return sequence;
+ }finally{clearTimeout(timer);}
+}
+function updateLoadMeter(data){
+ if(!loadVisit||loadVisit.status!=='ready')return;
+ if(data.server_id!==loadVisit.server){
+  loadVisit.status='error';siteStats={origin:currentOrigin(),scope:'current-display-session-delta',status:'error',error:'計測元サーバーが変わりました',stats:null};return;
+ }
+ mergeMeterSnapshot(loadVisit.observed,data.stats);
+ const delta=blankMeter(loadVisit.started_at);
+ for(const [protocol,fields] of Object.entries(meterFields))for(const field of fields)delta[protocol][field]=Math.max(0,loadVisit.observed[protocol][field]-loadVisit.baseline[protocol][field]);
+ const snapshot=localMeterSnapshot({started_at:loadVisit.started_at,sources:{load:{stats:delta}}});snapshot.ws.active=Number(data.stats.ws?.active)||0;
+ siteStats={origin:currentOrigin(),scope:'current-display-session-delta',status:'ready',started_at:loadVisit.started_at,stats:snapshot,
+  note:'HTTP/WSS during this display interval, including cross-origin resources. Same-session activity in other tabs can also be included.'};
+}
+
 function renderSiteMeter(){
  const origin=currentOrigin(),data=siteStats?.origin===origin?siteStats:null;
- $('meterSite').textContent=!origin?'—':data?.stats?size(data.stats.total.client_total):data?'計測不可':'取得中…';
- $('siteDetail').textContent=origin?(origin+' · 外部CDN等は除く'):'サイト未選択';
+ $('meterSite').textContent=!origin?'—':data?.stats?size(data.stats.total.client_total):data?.status==='error'?'計測不可':'計測準備中…';
+ $('siteDetail').textContent=origin?(origin+' · '+(data?.error||'今回の表示中のHTTP＋WSS')):'サイト未選択';
 }
 const meterDebug={version:1,note:'Up to 300 poll samples and 100 anomaly records; no raw IP/credentials. Page reload clears this history.',samples:[],anomalies:[]};
 let meterSampleSequence=0;
@@ -207,6 +242,7 @@ async function poll(){if(polling)return;polling=true;const controller=new AbortC
   if(epoch&&epoch!==data.server_id){cursor=0;records.clear();suppressed.clear();}epoch=data.server_id;
   for(const e of data.events)add(e);cursor=data.cursor||cursor;meterInfo=data.meter_info||null;serverStats=data.server_stats;sessionMeterGroups=data.session_meter_groups||{};
   await updateBrowserLedger(data);
+  updateLoadMeter(data);
   recordMeterSample({result:'ok',http_status:r.status,request_ms:Math.round(performance.now()-pollStart),server:data.server_id,group:meterInfo?.group||null,
    meter_version:meterInfo?.version||'legacy',peer:meterInfo?.peer||null,forwarded_chain:meterInfo?.forwarded_chain||[],trust_proxy_headers:meterInfo?.trust_proxy_headers??null,
    server_uptime_s:meterInfo?.server_uptime_s??null,client_bytes:(data.client_stats||data.stats).total.client_total,display_bytes:stats.total.client_total,session_bytes:data.stats.total.client_total,server_bytes:serverStats?.total?.client_total??null,
@@ -225,7 +261,7 @@ function textOutput(){
  '※ 表示中のフィルターに関係なく、現在保持しているログを保存します（最大2500件）。',
  'ログ接続状況: '+$('loghealth').textContent,'','=== 通信量（このブラウザの保存累計） ===',stats?JSON.stringify(stats,null,2):'未取得',
  '','=== サーバー全体の通信量（参考） ===',serverStats?JSON.stringify(serverStats,null,2):'未取得',
- '','=== 現在のサイト累計（宛先が同一オリジンのHTTP/WSSのみ） ===',siteStats?JSON.stringify(siteStats,null,2):'未取得/未選択',
+ '','=== 今回の読み込み通信量（現在の表示開始からのHTTP/WSS） ===',siteStats?JSON.stringify(siteStats,null,2):'未取得/未選択',
  '','=== 計器デバッグ：異常記録 ===',...meterDebug.anomalies.map(row=>JSON.stringify(row)),
  '','=== 計器デバッグ：取得履歴（最大300件） ===',...meterDebug.samples.map(row=>JSON.stringify(row)),
  '','=== このセッションの通信加算先 ===',JSON.stringify(sessionMeterGroups,null,2),'','=== イベント ==='];
