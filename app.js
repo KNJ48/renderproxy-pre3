@@ -1,7 +1,7 @@
 (()=>{
 'use strict';
 const $=id=>document.getElementById(id),sid=window.__SITEPORT_SESSION__,scope='/s/'+sid;
-let current='',polling=false,cursor=0,epoch='',stats=null,serverStats=null,toastTimer,localSequence=0;
+let current='',polling=false,cursor=0,epoch='',stats=null,serverStats=null,meterInfo=null,toastTimer,localSequence=0;
 let cacheReady=Promise.resolve(),cacheBusy=false;
 function cacheMessage(type){return new Promise((resolve,reject)=>{const worker=navigator.serviceWorker?.controller;if(!worker)return reject(Error('未接続'));const channel=new MessageChannel(),timer=setTimeout(()=>reject(Error('応答なし')),8000);channel.port1.onmessage=e=>{clearTimeout(timer);resolve(e.data);};worker.postMessage({type},[channel.port2]);});}
 async function cacheInfo(){if(cacheBusy||!navigator.serviceWorker?.controller)return;cacheBusy=true;try{const d=await cacheMessage('siteport-cache-info');$('cacheStatus').textContent='PC保存：'+d.items+' 素材 / '+size(d.bytes)+'（上限128 MB）';}catch{}finally{cacheBusy=false;}}
@@ -92,7 +92,7 @@ function meters(){if(!stats)return;const h=stats.http,w=stats.ws,t=stats.total;
  $('meterDirection').textContent='↑ '+size(t.upload)+' / ↓ '+size(t.download);
  $('httpDetail').textContent=h.requests+' 件 / 省略 '+(h.suppressed||0)+' 件';$('wsDetail').textContent='接続中 '+w.active+' / 累計 '+w.connections;
  $('egressDetail').textContent='サーバー→配信元 ＋ 利用者';
- $('measureDetails').textContent='HTTP：利用者→プロキシ '+size(h.client_rx)+' / プロキシ→利用者 '+size(h.client_tx)+' / 配信元→プロキシ '+size(h.upstream_rx)+' / プロキシ→配信元 '+size(h.upstream_tx)+'\nWebSocket：利用者→プロキシ '+size(w.client_rx)+' / プロキシ→利用者 '+size(w.client_tx)+' / 配信元→プロキシ '+size(w.upstream_rx)+' / プロキシ→配信元 '+size(w.upstream_tx)+'\nサーバー全体・外向き参考値：'+size(serverStats?.total?.outbound_reference)+'\n集計開始（UTC）：'+stats.started_at;
+ $('measureDetails').textContent='HTTP：利用者→プロキシ '+size(h.client_rx)+' / プロキシ→利用者 '+size(h.client_tx)+' / 配信元→プロキシ '+size(h.upstream_rx)+' / プロキシ→配信元 '+size(h.upstream_tx)+'\nWebSocket：利用者→プロキシ '+size(w.client_rx)+' / プロキシ→利用者 '+size(w.client_tx)+' / 配信元→プロキシ '+size(w.upstream_rx)+' / プロキシ→配信元 '+size(w.upstream_tx)+'\nサーバー全体・外向き参考値：'+size(serverStats?.total?.outbound_reference)+'\n集計開始（UTC）：'+stats.started_at+'\n集計ID：'+(meterInfo?.group||'旧版/未取得')+' / サーバー：'+(meterInfo?.server||'旧版/未取得');
 }
 async function poll(){if(polling)return;polling=true;const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),6500);let more=false;
  try{
@@ -100,14 +100,14 @@ async function poll(){if(polling)return;polling=true;const controller=new AbortC
   if(!r.ok)throw Error(r.status===410?'セッション切れ：プロキシのホームを再読み込みしてください':'ログAPI HTTP '+r.status);
   const data=await r.json();if(data.limits){const l=data.limits;$('limitStatus').textContent='直近60秒：'+l.pages+'/'+l.page_limit+'回・'+size(l.bytes)+' / '+size(l.byte_limit)+(l.retry_after?'（停止中・あと約'+l.retry_after+'秒）':'');}if(!Array.isArray(data.events)||!data.stats)throw Error('ログAPIの応答形式が違います。Pythonバックエンドを確認してください');
   if(epoch&&epoch!==data.server_id){cursor=0;records.clear();suppressed.clear();}epoch=data.server_id;
-  for(const e of data.events)add(e);cursor=data.cursor||cursor;stats=data.client_stats||data.stats;serverStats=data.server_stats;if(!$('economy').disabled){economy=data.settings?.economy??true;$('economy').textContent='節約 '+(economy?'ON':'OFF');}more=data.events.length>=300;
+  for(const e of data.events)add(e);cursor=data.cursor||cursor;meterInfo=data.meter_info||null;stats=data.client_stats||data.stats;serverStats=data.server_stats;if(!$('economy').disabled){economy=data.settings?.economy??true;$('economy').textContent='節約 '+(economy?'ON':'OFF');}more=data.events.length>=300;
   health('記録中 · '+new Date().toLocaleTimeString());meters();render();
  }catch(e){health('取得失敗 · '+(e.name==='AbortError'?'応答タイムアウト':e.message),true);}
  finally{clearTimeout(timeout);polling=false;if(more)setTimeout(poll,50);}
 }
-const output=()=>JSON.stringify({note:'HTTP body and WebSocket frame bytes only. TLS/TCP/IP, HTTP/upgrade headers, app/log API traffic, and direct browser traffic are excluded. Values reset when the server restarts; not provider billing measurements.',stats_scope:'client-ip-since-server-start',stats,server_stats:serverStats,events:[...records.values()].map(({_order,...e})=>e)},null,2);
+const output=()=>JSON.stringify({note:'HTTP body and WebSocket frame bytes only. TLS/TCP/IP, HTTP/upgrade headers, app/log API traffic, and direct browser traffic are excluded. Values reset when the server restarts; not provider billing measurements.',stats_scope:'client-ip-since-server-start',meter_info:meterInfo,stats,server_stats:serverStats,events:[...records.values()].map(({_order,...e})=>e)},null,2);
 function textOutput(){
- const lines=['SitePort 読み込みログ・通信量','保存日時: '+new Date().toISOString(),'プロキシ: '+location.origin,
+ const lines=['SitePort 読み込みログ・通信量','保存日時: '+new Date().toISOString(),'プロキシ: '+location.origin,'集計情報: '+JSON.stringify(meterInfo),
  '※ Cookie値・認証情報・会話本文は記録しません。ChatGPT入口のヘッダー詳細と入口エラーHTMLの伏せ字抜粋を含みます。共有前に確認してください。',
  '※ 通信量はHTTP本文とWebSocketフレームのみ。TLS/TCP/IP等を除く参考値です。サーバー再起動でリセットします。',
  '※ 表示中のフィルターに関係なく、現在保持しているログを保存します（最大2500件）。',

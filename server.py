@@ -89,14 +89,15 @@ def client_stats_for(key):
         return CLIENT_STATS[key]
 
 
-def account(sid, protocol, **deltas):
+def account(sid, protocol, *, _client_stats=None, **deltas):
     with LOCK:
         state = SESSIONS.get(sid)
         targets = [SERVER_STATS]
         if state:
             targets.append(state['stats'])
-            if state.get('client_stats') is not None:
-                targets.append(state['client_stats'])
+        client = _client_stats if _client_stats is not None else (state.get('client_stats') if state else None)
+        if client is not None:
+            targets.append(client)
         for stats in targets:
             for key, amount in deltas.items():
                 stats[protocol][key] += int(amount)
@@ -490,16 +491,20 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             sent = len(data)
             if getattr(self, '_meter_response', False):
-                account(self.sid, 'http', client_tx=sent)
+                self.account('http', client_tx=sent)
         self.close_connection = True
         return sent
 
     def suppress(self, target, reason):
-        account(self.sid, 'http', suppressed=1)
+        self.account('http', suppressed=1)
         audio = reason == 'background-music'
         sent = self.reply(200 if audio else 204, SILENCE if audio else b'', 'audio/wav' if audio else 'text/plain')
         event(self.sid, {'kind': 'economy-skip', 'url': clean_url(target), 'status': 200 if audio else 204,
                          'bytes': sent, 'message': reason + ' omitted; economy mode ON'})
+
+    def account(self, protocol, **deltas):
+        # Capture the request/WS connection's meter, not the session creator's IP.
+        account(self.sid, protocol, _client_stats=self.client_meter, **deltas)
 
     def session(self):
         self.original_path = self.path
@@ -529,6 +534,7 @@ class Handler(BaseHTTPRequestHandler):
                 if candidate is None: break
                 del SESSIONS[candidate]
             self.sid, self.state = sid, SESSIONS[sid]
+            self.client_meter = client_stats_for(self.rate_key)
 
     def target(self):
         target = unproxy(self.path)
@@ -592,7 +598,10 @@ class Handler(BaseHTTPRequestHandler):
                 cursor = entries[-1]['id'] if entries else since
                 payload = {'limits': LIMITER.snapshot(self.rate_key), 'settings': {'economy': self.state.get('economy', True)}, 'server_id': SERVER_ID, 'cursor': cursor, 'events': entries,
                            'stats': stats_snapshot(self.state['stats']), 'client_stats': stats_snapshot(client_stats_for(self.rate_key)),
-                           'stats_scope': 'client-ip-since-server-start', 'server_stats': stats_snapshot(SERVER_STATS)}
+                           'stats_scope': 'client-ip-since-server-start',
+                           'meter_info': {'server': SERVER_ID, 'group': hashlib.blake2s(self.rate_key.encode(), key=SERVER_ID.encode(), digest_size=8).hexdigest(),
+                                          'scope': 'client-ip', 'version': 'request-meter-v2'},
+                           'server_stats': stats_snapshot(SERVER_STATS)}
             self.reply(200, json.dumps(payload, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
             return
         if path == '/__up/logs':
@@ -675,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
     def proxy(self, target):
         global CACHE_BYTES
         start = time.monotonic()
-        account(self.sid, 'http', requests=1)
+        self.account('http', requests=1)
         event(self.sid, {'kind': 'proxy-request', 'method': self.command, 'url': clean_url(target), 'status': 'pending'})
         reason = optional_minefun_media(target) if self.command in ('GET', 'HEAD') and self.state.get('economy', True) else None
         if reason:
@@ -701,7 +710,7 @@ class Handler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_BODY: raise ValueError('Request body exceeds 8 MB')
         if self.headers.get('Transfer-Encoding'): raise ValueError('Chunked uploads are not supported')
         body = self.rfile.read(length) if length else None
-        account(self.sid, 'http', client_rx=len(body or b''))
+        self.account('http', client_rx=len(body or b''))
         trace_id = secrets.token_hex(8) if http_trace.enabled(self.command, target) else None
         if trace_id:
             event(self.sid, {'kind': 'http-trace-request', 'url': clean_url(target), 'trace_id': trace_id,
@@ -717,7 +726,7 @@ class Handler(BaseHTTPRequestHandler):
             phase=time.monotonic()
             try:
                 c.request(self.command, U.urlunsplit(('', '', p.path or '/', p.query, '')), body, headers)
-                account(self.sid, 'http', upstream_tx=len(body or b''))
+                self.account('http', upstream_tx=len(body or b''))
                 r = c.getresponse()
             except (OSError,http.client.HTTPException):
                 # Idle keep-alive sockets can have closed remotely. Retry ONLY bodyless
@@ -750,11 +759,11 @@ class Handler(BaseHTTPRequestHandler):
                 while time.monotonic() < until:
                     chunk = r.read1(8192)
                     if not chunk: break
-                    account(self.sid, 'http', upstream_rx=len(chunk))
+                    self.account('http', upstream_rx=len(chunk))
                     try: LIMITER.reserve(self.rate_key,len(chunk))
                     except RateLimited: break
                     self.wfile.write(chunk)
-                    account(self.sid, 'http', client_tx=len(chunk))
+                    self.account('http', client_tx=len(chunk))
                     self.wfile.flush()
                 return
             content_length = r.getheader('Content-Length')
@@ -768,7 +777,7 @@ class Handler(BaseHTTPRequestHandler):
             data = r.read(MAX_RESPONSE + 1)
             reusable=not getattr(r,'will_close',True) and len(data)<=MAX_RESPONSE and getattr(r,'isclosed',lambda:True)()
             timings['read']=round((time.monotonic()-phase)*1000)
-            account(self.sid, 'http', upstream_rx=len(data))
+            self.account('http', upstream_rx=len(data))
             if len(data) > MAX_RESPONSE: raise ValueError('Response exceeds 64 MB')
             encoding = r.getheader('Content-Encoding', '').lower()
             if encoding in ('gzip', 'deflate'):
@@ -867,10 +876,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             if b' 101 ' not in response.split(b'\r\n', 1)[0]: return
             active = True
-            account(self.sid, 'ws', connections=1, active=1)
+            self.account('ws', connections=1, active=1)
             tail = response.partition(b'\r\n\r\n')[2]
             if tail:
-                account(self.sid, 'ws', upstream_rx=len(tail), client_tx=len(tail))
+                self.account('ws', upstream_rx=len(tail), client_tx=len(tail))
                 traffic('download', len(tail))
             s.settimeout(None)
 
@@ -881,10 +890,10 @@ class Handler(BaseHTTPRequestHandler):
                         if not (isinstance(a, ssl.SSLSocket) and a.pending()) and not select.select([a], [], [], 1)[0]:continue
                         chunk = a.recv(65536)
                         if not chunk: break
-                        account(self.sid, 'ws', **{incoming: len(chunk)})
+                        self.account('ws', **{incoming: len(chunk)})
                         LIMITER.reserve(self.rate_key,len(chunk))
                         b.sendall(chunk)
-                        account(self.sid, 'ws', **{outgoing: len(chunk)})
+                        self.account('ws', **{outgoing: len(chunk)})
                         traffic(direction, len(chunk))
                 except (OSError, RateLimited): pass
                 try: b.shutdown(socket.SHUT_WR)
@@ -899,7 +908,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             s.close()
             if active:
-                account(self.sid, 'ws', active=-1)
+                self.account('ws', active=-1)
                 event(self.sid, {'kind': 'ws-summary', 'url': clean_url(target), 'bytes': sum(transferred.values()),
                                  'ms': round((time.monotonic() - started) * 1000),
                                  'message': 'upload=' + str(transferred['upload']) + ' B; download=' + str(transferred['download']) + ' B'})
