@@ -40,12 +40,13 @@ document.addEventListener('fullscreenchange',()=>{if(gameFull&&nativeFull&&!docu
 const fullEscape=e=>{if(e.key==='Escape'&&gameFull)leaveFullscreen();};
 document.addEventListener('keydown',fullEscape);
 $('page').addEventListener('load',()=>{try{$('page').contentDocument?.addEventListener('keydown',fullEscape);}catch{}});
+function navigationURL(value){const bytes=new TextEncoder().encode(value);return scope+'/__up/navigate/'+btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
 async function open(value){let u;try{value=value.trim();if(!/^https?:\/\//i.test(value))value='https://'+value;u=new URL(value);if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw 0;}catch{toast('HTTP/HTTPSのURLを入力してください');return;}
  await cacheReady;
  const sequence=await prepareLoadMeter(u.href);if(sequence===null||sequence!==loadSequence)return;
  current=u.href;applyBrowserLedger(readBrowserLedger());renderSiteMeter();$('fullscreen').disabled=false;$('standalone').disabled=false;$('url').value=current;$('home').hidden=true;$('page').hidden=false;$('status').textContent='読み込み中 · '+current;
  if(innerWidth>760)$('logs').hidden=false;
- $('page').src=scope+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash;
+ $('page').src=navigationURL(u.href);$('page').removeAttribute('srcdoc');delete $('page').dataset.reloadRestore;
 }
 $('googleSearch').onclick=()=>{$('googleDialog').showModal();$('googleQuery').focus();};
 $('googleClose').onclick=()=>$('googleDialog').close();
@@ -71,7 +72,9 @@ $('linkbtn').onclick=()=>{
 $('linkClose').onclick=()=>$('linkDialog').close();
 $('address').onsubmit=e=>{e.preventDefault();open($('url').value);};document.querySelectorAll('[data-url]').forEach(b=>b.onclick=()=>open(b.dataset.url));
 $('homebtn').onclick=()=>{leaveFullscreen();$('fullscreen').disabled=true;$('standalone').disabled=true;$('page').src='about:blank';$('page').hidden=true;$('home').hidden=false;current='';loadSequence++;loadVisit=null;siteStats=null;renderSiteMeter();$('status').textContent='準備完了 · URLを入力してください';};
-$('reload').onclick=async()=>{if(!current)return;const target=current,sequence=await prepareLoadMeter(target);if(sequence===null||sequence!==loadSequence)return;try{$('page').contentWindow.location.reload();}catch{open(target);}};
+$('reload').onclick=async()=>{if(!current)return;const target=current,sequence=await prepareLoadMeter(target);if(sequence===null||sequence!==loadSequence)return;
+ try{const r=await fetch(scope+'/__up/page-open',{method:'POST',cache:'no-store'});if(!r.ok){const text=await r.text();if(!$('page').hasAttribute('srcdoc'))try{$('page').dataset.reloadRestore=$('page').contentWindow.location.href;}catch{}$('page').srcdoc='<meta charset="utf-8"><pre>'+text.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))+'</pre>';poll();return;}
+ if($('page').hasAttribute('srcdoc')){if($('page').dataset.reloadRestore)$('page').src=$('page').dataset.reloadRestore;$('page').removeAttribute('srcdoc');delete $('page').dataset.reloadRestore;}else $('page').contentWindow.location.reload();}catch{toast('再読み込みを開始できませんでした。もう一度お試しください');}};
 $('page').addEventListener('load',()=>{if(current)$('status').textContent='ページ応答あり · '+current;poll();});
 $('logbtn').onclick=()=>{$('logs').hidden=!$('logs').hidden;render();poll();};$('closelog').onclick=()=>$('logs').hidden=true;$('filter').oninput=render;$('refreshlog').onclick=()=>poll();
 window.addEventListener('message',e=>{

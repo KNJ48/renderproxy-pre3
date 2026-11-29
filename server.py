@@ -364,7 +364,7 @@ def clean_url(url):
         p = U.urlsplit(url)
         if re.fullmatch(r'/(?:b/)?[A-Za-z0-9_-]{8,8192}={0,2}', p.path):
             return '[encoded-url]'
-        return U.urlunsplit((p.scheme, p.netloc, re.sub(r'/s/[A-Za-z0-9_-]{20,80}/', '/s/[session]/', p.path), '', ''))
+        return U.urlunsplit((p.scheme, p.netloc, re.sub(r'/__up/navigate/[A-Za-z0-9_-]+={0,2}', '/__up/navigate/[encoded-url]', re.sub(r'/s/[A-Za-z0-9_-]{20,80}/', '/s/[session]/', p.path)), '', ''))
     except ValueError:
         return ''
 
@@ -471,7 +471,14 @@ class Rewriter(HTMLParser):
     def handle_decl(self, text): self.out.append('<!' + text + '>')
 
 
-def rewrite(data, ct, base, sid="", economy=True, browser_cookies=None):
+def html_has_markup(data):
+    # A text/html response can be an exact-match API sentinel such as "OK".
+    # Do not inject scripts into plaintext merely because of the MIME type.
+    return bool(re.search(rb'<(?:!doctype\b|/?[A-Za-z][A-Za-z0-9:_-]*(?:\s|/?>))',data[:65536],re.I))
+
+
+def rewrite(data, ct, base, sid="", economy=True, browser_cookies=None, croxy_bridge=False):
+    if 'html' in ct.lower() and not html_has_markup(data):return data
     charset = re.search(r'charset\s*=\s*[\'"]?([^;\s\'"]+)', ct, re.I)
     try:
         text = data.decode(charset[1] if charset else 'utf-8', errors='replace')
@@ -482,6 +489,7 @@ def rewrite(data, ct, base, sid="", economy=True, browser_cookies=None):
         p.feed(text)
         text = ''.join(p.out)
         config_data={'url':base,'session':sid,'economy':economy}
+        if croxy_bridge:config_data['croxyBridge']=True
         if browser_cookies is not None:config_data.update(cookieBridge=True,browserCookies=browser_cookies)
         config = json.dumps(config_data, ensure_ascii=True).replace('<', '\\u003c')
         injection = '<script>window.__UP_CONFIG__=' + config + ';</script><script src="' + scoped('/__up/runtime.js', sid) + '"></script><script src="' + scoped('/__up/diagnostics.js', sid) + '"></script>'
@@ -630,6 +638,23 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('/__up/runtime.js', '/__up/diagnostics.js', '/__up/app.js', '/__up/chatgpt-cookies.js'):
             self.reply(200, (ROOT / path.rsplit('/', 1)[-1]).read_bytes(), 'text/javascript; charset=utf-8')
             return
+        if path.startswith('/__up/navigate/'):
+            encoded=path[len('/__up/navigate/'):]
+            target=decode_link('/'+encoded)
+            if not target:raise ValueError('Invalid navigation URL')
+            if self.command=='GET' and U.urlsplit(self.path).query:
+                p=U.urlsplit(target);target=U.urlunsplit((p.scheme,p.netloc,p.path,U.urlsplit(self.path).query,p.fragment))
+            LIMITER.page(self.rate_key)
+            with self.state['lock']:
+                now=time.monotonic()
+                tickets=[(u,t) for u,t in self.state.get('navigation_tickets',[]) if t>now]
+                self.state['navigation_tickets']=(tickets+[(target,now+30)])[-32:]
+            self.reply(307 if self.command not in ('GET','HEAD') else 302,b'',headers=[('Location',proxify(target,target,self.sid))])
+            return
+        if path == '/__up/page-open' and self.command == 'POST':
+            LIMITER.page(self.rate_key)
+            self.reply(204)
+            return
         if path == '/__up/events' and self.command == 'POST':
             length = int(self.headers.get('Content-Length', '0'))
             if not 0 < length <= 262144: raise ValueError('Invalid log size')
@@ -686,7 +711,18 @@ class Handler(BaseHTTPRequestHandler):
         refpath=U.urlsplit(self.headers.get('Referer','')).path
         try: ref_is_page=bool(unproxy(refpath))
         except ValueError: ref_is_page=False
-        self._is_page_navigation=(dest=='document' or (dest=='iframe' and (not ref_is_page or U.urlsplit(target).hostname=='minefun.io')) or (not dest and not self.headers.get('Sec-Fetch-Mode')))
+        # Iframes are never inferred as user opens: ad frames can suppress their
+        # Referer and inherit Sec-Fetch-User from the first click. Management and
+        # main-frame user links explicitly record their navigation instead.
+        prepaid=False
+        if dest in ('document','iframe'):
+            with self.state['lock']:
+                now=time.monotonic();tickets=[(u,t) for u,t in self.state.get('navigation_tickets',[]) if t>now]
+                for i,(url,_) in enumerate(tickets):
+                    if url.split('#',1)[0]==target.split('#',1)[0]:
+                        tickets.pop(i);prepaid=True;break
+                self.state['navigation_tickets']=tickets
+        self._is_page_navigation=not prepaid and ((dest=='document' and self.headers.get('Sec-Fetch-User')=='?1') or (not dest and not self.headers.get('Sec-Fetch-Mode')))
         LIMITER.check(self.rate_key)
         if self._is_page_navigation and dest in ('document','iframe'):
             LIMITER.check_page(self.rate_key)
@@ -760,6 +796,13 @@ class Handler(BaseHTTPRequestHandler):
             self.suppress(target, reason)
             return
         p = U.urlsplit(target)
+        with self.state['lock']:
+            if p.scheme=='https' and p.hostname in ('www.croxyproxy.com','croxyproxy.com'):
+                self.state['croxy_seen']=True
+            if self.state.get('croxy_seen') and p.scheme=='https' and p.path=='/__cp2.php':
+                origins=self.state.setdefault('croxy_origins',set())
+                if len(origins)<32:origins.add(site_origin(target))
+            croxy_bridge=(p.scheme=='https' and p.hostname in ('www.croxyproxy.com','croxyproxy.com')) or site_origin(target) in self.state.get('croxy_origins',set())
         headers, cookie_req = self.upstream_headers(target)
         cacheable = self.command == 'GET' and self.headers.get('X-Up-Cookie-Bridge')!='1' and bool(ASSET_RE.search(p.path)) and not any(k.lower() in ('authorization', 'cookie', 'range') for k in headers)
         if cacheable:
@@ -865,9 +908,11 @@ class Handler(BaseHTTPRequestHandler):
                     event(self.sid, {'kind': 'upstream-denial', 'url': clean_url(target),
                                      'status': r.status, **denial})
             phase=time.monotonic()
-            transformed = ct.lower().startswith(TEXT)
+            transformed = ct.lower().startswith(TEXT) and not ('html' in ct.lower() and not html_has_markup(data))
             if transformed and self.command != 'HEAD':
-                data = rewrite(data, ct, target, self.sid, self.state.get('economy', True), self.browser_cookies(target) if cookie_bridge.enabled(target) and 'html' in ct.lower() else None)
+                data = rewrite(data, ct, target, self.sid, self.state.get('economy', True), self.browser_cookies(target) if cookie_bridge.enabled(target) and 'html' in ct.lower() else None, croxy_bridge=croxy_bridge)
+                if croxy_bridge and p.path=='/__cpa.sw.js':
+                    data=("importScripts("+json.dumps(scoped('/__up/runtime.js',self.sid))+");\n").encode()+data
                 ct = ct.split(';')[0] + '; charset=utf-8'
             timings['rewrite']=round((time.monotonic()-phase)*1000)
             extra = []
