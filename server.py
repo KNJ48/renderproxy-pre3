@@ -105,7 +105,7 @@ def meter_identity(peer, forwarded, key):
         except ValueError:
             chain.append('[invalid]')
     return {'server':SERVER_ID,'group':meter_fingerprint(key),'scope':'client-ip',
-            'version':'meter-debug-site-v1','peer':meter_fingerprint(client_ip(peer)),
+            'version':'browser-local-meter-v1','peer':meter_fingerprint(client_ip(peer)),
             'forwarded_chain':chain,'trust_proxy_headers':TRUST_PROXY,
             'server_uptime_s':round(time.monotonic()-BOOT_MONOTONIC,2)}
 
@@ -132,7 +132,7 @@ def site_stats_for(key, origin):
         return SITE_STATS[pair]
 
 
-def account(sid, protocol, *, _client_stats=None, _site_stats=None, _meter_group=None, **deltas):
+def account(sid, protocol, *, _client_stats=None, _site_stats=None, _site_origin=None, _meter_group=None, **deltas):
     with LOCK:
         state = SESSIONS.get(sid)
         targets = [SERVER_STATS]
@@ -143,6 +143,11 @@ def account(sid, protocol, *, _client_stats=None, _site_stats=None, _meter_group
             targets.append(client)
         if _site_stats is not None:
             targets.append(_site_stats)
+        if state is not None and _site_origin:
+            by_site=state.setdefault('site_stats',{})
+            if _site_origin in by_site or len(by_site)<256:
+                if _site_origin not in by_site:by_site[_site_origin]=new_stats()
+                targets.append(by_site[_site_origin])
         if state is not None and _meter_group:
             paths=state.setdefault('meter_paths',{})
             group=_meter_group if _meter_group in paths or len(paths)<32 else '[overflow]'
@@ -557,7 +562,8 @@ class Handler(BaseHTTPRequestHandler):
     def account(self, protocol, **deltas):
         # Capture the request/WS connection's meter, not the session creator's IP.
         account(self.sid, protocol, _client_stats=self.client_meter,
-                _site_stats=getattr(self,'site_meter',None), _meter_group=self.meter_group, **deltas)
+                _site_stats=getattr(self,'site_meter',None), _site_origin=getattr(self,'meter_site_origin',None),
+                _meter_group=self.meter_group, **deltas)
 
     def session(self):
         self.original_path = self.path
@@ -660,6 +666,8 @@ class Handler(BaseHTTPRequestHandler):
                            'session_meter_groups': {k:dict(v) for k,v in self.state.get('meter_paths',{}).items()},
                            'site_meter': {'origin':selected_site,'scope':'destination-origin',
                                           'stats':stats_snapshot(selected_stats) if selected_stats is not None else None},
+                           'session_site_meter': {'origin':selected_site,'scope':'session-destination-origin',
+                               'stats':stats_snapshot(self.state['site_stats'][selected_site]) if selected_site in self.state.get('site_stats',{}) else None},
                            'server_stats': stats_snapshot(SERVER_STATS)}
             self.reply(200, json.dumps(payload, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
             return
@@ -672,7 +680,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._meter_response = True
         target = unwrap_google_link(self.target())
-        self.site_meter = site_stats_for(self.rate_key,site_origin(target))
+        self.meter_site_origin = site_origin(target)
+        self.site_meter = site_stats_for(self.rate_key,self.meter_site_origin)
         dest=self.headers.get('Sec-Fetch-Dest','')
         refpath=U.urlsplit(self.headers.get('Referer','')).path
         try: ref_is_page=bool(unproxy(refpath))
