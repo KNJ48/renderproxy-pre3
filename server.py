@@ -75,12 +75,29 @@ def new_stats():
 
 
 SERVER_STATS = new_stats()
+# Shared by sessions: page reloads/cookie deletion do not reset client totals.
+# Bound memory without evicting existing totals; excess keys share an overflow bucket.
+CLIENT_STATS = {}
+
+
+def client_stats_for(key):
+    with LOCK:
+        if key not in CLIENT_STATS and len(CLIENT_STATS) >= 4096:
+            key = '__overflow__'
+        if key not in CLIENT_STATS:
+            CLIENT_STATS[key] = new_stats()
+        return CLIENT_STATS[key]
 
 
 def account(sid, protocol, **deltas):
     with LOCK:
         state = SESSIONS.get(sid)
-        for stats in ([SERVER_STATS, state['stats']] if state else [SERVER_STATS]):
+        targets = [SERVER_STATS]
+        if state:
+            targets.append(state['stats'])
+            if state.get('client_stats') is not None:
+                targets.append(state['client_stats'])
+        for stats in targets:
             for key, amount in deltas.items():
                 stats[protocol][key] += int(amount)
 
@@ -504,7 +521,8 @@ class Handler(BaseHTTPRequestHandler):
             if sid not in SESSIONS:
                 sid = secrets.token_urlsafe(24)
                 SESSIONS[sid] = {'jar': http.cookiejar.CookieJar(), 'lock': threading.RLock(),
-                                 'events': deque(maxlen=2500), 'last': None, 'stats': new_stats(), 'economy': True}
+                                 'events': deque(maxlen=2500), 'last': None, 'stats': new_stats(),
+                                 'client_stats': client_stats_for(self.rate_key), 'economy': True}
             SESSIONS.move_to_end(sid)
             while len(SESSIONS) > 128:
                 candidate = next((k for k, state in SESSIONS.items() if not state['stats']['ws']['active'] and k != sid), None)
@@ -573,7 +591,8 @@ class Handler(BaseHTTPRequestHandler):
                 entries = [e for e in self.state['events'] if e['id'] > since][:300]
                 cursor = entries[-1]['id'] if entries else since
                 payload = {'limits': LIMITER.snapshot(self.rate_key), 'settings': {'economy': self.state.get('economy', True)}, 'server_id': SERVER_ID, 'cursor': cursor, 'events': entries,
-                           'stats': stats_snapshot(self.state['stats']), 'server_stats': stats_snapshot(SERVER_STATS)}
+                           'stats': stats_snapshot(self.state['stats']), 'client_stats': stats_snapshot(client_stats_for(self.rate_key)),
+                           'stats_scope': 'client-ip-since-server-start', 'server_stats': stats_snapshot(SERVER_STATS)}
             self.reply(200, json.dumps(payload, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
             return
         if path == '/__up/logs':

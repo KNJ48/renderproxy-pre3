@@ -100,18 +100,18 @@ async function poll(){if(polling)return;polling=true;const controller=new AbortC
   if(!r.ok)throw Error(r.status===410?'セッション切れ：プロキシのホームを再読み込みしてください':'ログAPI HTTP '+r.status);
   const data=await r.json();if(data.limits){const l=data.limits;$('limitStatus').textContent='直近60秒：'+l.pages+'/'+l.page_limit+'回・'+size(l.bytes)+' / '+size(l.byte_limit)+(l.retry_after?'（停止中・あと約'+l.retry_after+'秒）':'');}if(!Array.isArray(data.events)||!data.stats)throw Error('ログAPIの応答形式が違います。Pythonバックエンドを確認してください');
   if(epoch&&epoch!==data.server_id){cursor=0;records.clear();suppressed.clear();}epoch=data.server_id;
-  for(const e of data.events)add(e);cursor=data.cursor||cursor;stats=data.stats;serverStats=data.server_stats;if(!$('economy').disabled){economy=data.settings?.economy??true;$('economy').textContent='節約 '+(economy?'ON':'OFF');}more=data.events.length>=300;
+  for(const e of data.events)add(e);cursor=data.cursor||cursor;stats=data.client_stats||data.stats;serverStats=data.server_stats;if(!$('economy').disabled){economy=data.settings?.economy??true;$('economy').textContent='節約 '+(economy?'ON':'OFF');}more=data.events.length>=300;
   health('記録中 · '+new Date().toLocaleTimeString());meters();render();
  }catch(e){health('取得失敗 · '+(e.name==='AbortError'?'応答タイムアウト':e.message),true);}
  finally{clearTimeout(timeout);polling=false;if(more)setTimeout(poll,50);}
 }
-const output=()=>JSON.stringify({note:'HTTP body and WebSocket frame bytes only. TLS/TCP/IP, HTTP/upgrade headers, app/log API traffic, and direct browser traffic are excluded. Values reset when the server restarts; not provider billing measurements.',stats,server_stats:serverStats,events:[...records.values()].map(({_order,...e})=>e)},null,2);
+const output=()=>JSON.stringify({note:'HTTP body and WebSocket frame bytes only. TLS/TCP/IP, HTTP/upgrade headers, app/log API traffic, and direct browser traffic are excluded. Values reset when the server restarts; not provider billing measurements.',stats_scope:'client-ip-since-server-start',stats,server_stats:serverStats,events:[...records.values()].map(({_order,...e})=>e)},null,2);
 function textOutput(){
  const lines=['SitePort 読み込みログ・通信量','保存日時: '+new Date().toISOString(),'プロキシ: '+location.origin,
  '※ Cookie値・認証情報・会話本文は記録しません。ChatGPT入口のヘッダー詳細と入口エラーHTMLの伏せ字抜粋を含みます。共有前に確認してください。',
  '※ 通信量はHTTP本文とWebSocketフレームのみ。TLS/TCP/IP等を除く参考値です。サーバー再起動でリセットします。',
  '※ 表示中のフィルターに関係なく、現在保持しているログを保存します（最大2500件）。',
- 'ログ接続状況: '+$('loghealth').textContent,'','=== 通信量 ===',stats?JSON.stringify(stats,null,2):'未取得',
+ 'ログ接続状況: '+$('loghealth').textContent,'','=== 通信量（同じIPの累計・サーバー起動中） ===',stats?JSON.stringify(stats,null,2):'未取得',
  '','=== サーバー全体の通信量（参考） ===',serverStats?JSON.stringify(serverStats,null,2):'未取得','','=== イベント ==='];
  for(const {_order,...e} of [...records.values()].sort((a,b)=>a._order-b._order)){
   lines.push('['+(e.time||'時刻不明')+'] '+(e.kind||'event')+'  status='+(e.status??'—')+(e.ms!==undefined?'  '+e.ms+' ms':''),e.url||'');
