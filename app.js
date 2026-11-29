@@ -1,7 +1,7 @@
 (()=>{
 'use strict';
 const $=id=>document.getElementById(id),sid=window.__SITEPORT_SESSION__,scope='/s/'+sid;
-let current='',polling=false,cursor=0,epoch='',stats=null,serverStats=null,meterInfo=null,toastTimer,localSequence=0;
+let current='',polling=false,cursor=0,epoch='',stats=null,serverStats=null,meterInfo=null,siteStats=null,sessionMeterGroups={},toastTimer,localSequence=0;
 let cacheReady=Promise.resolve(),cacheBusy=false;
 function cacheMessage(type){return new Promise((resolve,reject)=>{const worker=navigator.serviceWorker?.controller;if(!worker)return reject(Error('未接続'));const channel=new MessageChannel(),timer=setTimeout(()=>reject(Error('応答なし')),8000);channel.port1.onmessage=e=>{clearTimeout(timer);resolve(e.data);};worker.postMessage({type},[channel.port2]);});}
 async function cacheInfo(){if(cacheBusy||!navigator.serviceWorker?.controller)return;cacheBusy=true;try{const d=await cacheMessage('siteport-cache-info');$('cacheStatus').textContent='PC保存：'+d.items+' 素材 / '+size(d.bytes)+'（上限128 MB）';}catch{}finally{cacheBusy=false;}}
@@ -42,7 +42,7 @@ document.addEventListener('keydown',fullEscape);
 $('page').addEventListener('load',()=>{try{$('page').contentDocument?.addEventListener('keydown',fullEscape);}catch{}});
 async function open(value){let u;try{value=value.trim();if(!/^https?:\/\//i.test(value))value='https://'+value;u=new URL(value);if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw 0;}catch{toast('HTTP/HTTPSのURLを入力してください');return;}
  await cacheReady;
- current=u.href;$('fullscreen').disabled=false;$('standalone').disabled=false;$('url').value=current;$('home').hidden=true;$('page').hidden=false;$('status').textContent='読み込み中 · '+current;
+ current=u.href;siteStats=null;renderSiteMeter();$('fullscreen').disabled=false;$('standalone').disabled=false;$('url').value=current;$('home').hidden=true;$('page').hidden=false;$('status').textContent='読み込み中 · '+current;
  if(innerWidth>760)$('logs').hidden=false;
  $('page').src=scope+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash;
 }
@@ -69,7 +69,7 @@ $('linkbtn').onclick=()=>{
 };
 $('linkClose').onclick=()=>$('linkDialog').close();
 $('address').onsubmit=e=>{e.preventDefault();open($('url').value);};document.querySelectorAll('[data-url]').forEach(b=>b.onclick=()=>open(b.dataset.url));
-$('homebtn').onclick=()=>{leaveFullscreen();$('fullscreen').disabled=true;$('standalone').disabled=true;$('page').src='about:blank';$('page').hidden=true;$('home').hidden=false;current='';$('status').textContent='準備完了 · URLを入力してください';};
+$('homebtn').onclick=()=>{leaveFullscreen();$('fullscreen').disabled=true;$('standalone').disabled=true;$('page').src='about:blank';$('page').hidden=true;$('home').hidden=false;current='';siteStats=null;renderSiteMeter();$('status').textContent='準備完了 · URLを入力してください';};
 $('reload').onclick=()=>{if(!current)return;try{$('page').contentWindow.location.reload();}catch{open(current);}};
 $('page').addEventListener('load',()=>{if(current)$('status').textContent='ページ応答あり · '+current;poll();});
 $('logbtn').onclick=()=>{$('logs').hidden=!$('logs').hidden;render();poll();};$('closelog').onclick=()=>$('logs').hidden=true;$('filter').oninput=render;$('refreshlog').onclick=()=>poll();
@@ -77,7 +77,7 @@ window.addEventListener('message',e=>{
  if(e.origin!==location.origin||e.source!==$('page').contentWindow)return;
  if(e.data?.type==='siteport:log'){add(e.data.event);scheduleRender();return;}
  if(e.data?.type!=='siteport:page')return;
- try{const u=new URL(e.data.url);if(!['http:','https:'].includes(u.protocol))return;current=u.href;$('url').value=current;$('status').textContent=(e.data.title||'ページ応答あり')+' · '+u.hostname;}catch{}
+ try{const u=new URL(e.data.url);if(!['http:','https:'].includes(u.protocol))return;if(currentOrigin()!==u.origin){siteStats=null;}current=u.href;renderSiteMeter();$('url').value=current;$('status').textContent=(e.data.title||'ページ応答あり')+' · '+u.hostname;}catch{}
 });
 let scheduled=false;
 function scheduleRender(){if(scheduled)return;scheduled=true;setTimeout(()=>{scheduled=false;render();},300);}
@@ -87,7 +87,38 @@ function render(){const all=[...records.values()].sort((a,b)=>a._order-b._order)
  for(const e of list){const d=document.createElement('div');d.className='entry';const meta=document.createElement('div');meta.className='meta';const code=document.createElement('span');code.className=Number(e.status)>=400||String(e.kind).includes('error')?'code bad':'code';code.textContent=e.status??'—';const info=document.createElement('span');info.textContent=(e.kind||'event')+(e.ms!==undefined?' · '+e.ms+' ms':'')+(e.bytes!==undefined?' · '+size(e.bytes):'');meta.append(code,info);const u=document.createElement('div');u.className='url';u.textContent=e.url||'';d.append(meta,u);if(e.message){const m=document.createElement('div');m.className='error';m.textContent=String(e.message).slice(0,700);d.append(m);}if(String(e.kind).startsWith('http-trace-')){const details=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');summary.textContent='通信の詳細（伏せ字あり）';pre.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere';const {_order,...detail}=e;pre.textContent=JSON.stringify(detail,null,2);details.append(summary,pre);d.append(details);}frag.append(d);}
  $('entries').replaceChildren(frag);
 }
-function meters(){if(!stats)return;const h=stats.http,w=stats.ws,t=stats.total;
+function currentOrigin(){try{return current?new URL(current).origin:'';}catch{return '';}}
+function renderSiteMeter(){
+ const origin=currentOrigin(),data=siteStats?.origin===origin?siteStats:null;
+ $('meterSite').textContent=!origin?'—':data?.stats?size(data.stats.total.client_total):data?'計測不可':'取得中…';
+ $('siteDetail').textContent=origin?(origin+' · 外部CDN等は除く'):'サイト未選択';
+}
+const meterDebug={version:1,note:'Up to 300 poll samples and 100 anomaly records; no raw IP/credentials. Page reload clears this history.',samples:[],anomalies:[]};
+let meterSampleSequence=0;
+function recordMeterSample(sample){
+ const previous=meterDebug.samples.findLast(row=>row.result==='ok');sample.sequence=++meterSampleSequence;sample.observed_at=new Date().toISOString();
+ const anomalies=[];
+ if(sample.result==='ok'&&previous?.result==='ok'){
+  if(sample.server!==previous.server)anomalies.push('server-changed');
+  else if(sample.group!==previous.group)anomalies.push('meter-group-changed');
+  else{
+   if(sample.client_bytes<previous.client_bytes)anomalies.push('client-total-decreased');
+   if(sample.session_bytes<previous.session_bytes)anomalies.push('session-total-decreased');
+   if(sample.server_bytes<previous.server_bytes)anomalies.push('server-total-decreased');
+   if(sample.site_origin&&sample.site_origin===previous.site_origin&&sample.site_bytes!==null&&previous.site_bytes!==null&&sample.site_bytes<previous.site_bytes)anomalies.push('site-total-decreased');
+  }
+ }
+ if(sample.result!=='ok')anomalies.push('poll-error');
+ if(anomalies.length){
+  const item={sequence:sample.sequence,observed_at:sample.observed_at,types:anomalies,previous:previous||null,current:{...sample}};
+  meterDebug.anomalies.push(item);if(meterDebug.anomalies.length>100)meterDebug.anomalies.shift();
+  const warning=$('meterWarning');warning.hidden=false;
+  warning.textContent='計器の異常/切替を検出：'+anomalies.join(', ')+'。値は補正せず記録しています。「TXT保存」で履歴を保存してください。';
+ }
+ meterDebug.samples.push(sample);if(meterDebug.samples.length>300)meterDebug.samples.shift();
+ $('meterDebugStatus').textContent='取得履歴 '+meterDebug.samples.length+'件 / 異常記録 '+meterDebug.anomalies.length+'件\n最新：'+JSON.stringify(sample,null,2);
+}
+function meters(){renderSiteMeter();if(!stats)return;const h=stats.http,w=stats.ws,t=stats.total;
  $('meterTotal').textContent=size(t.client_total);$('meterHttp').textContent=size(t.http_total);$('meterWs').textContent=size(t.ws_total);$('meterEgress').textContent=size(t.outbound_reference);
  $('meterDirection').textContent='↑ '+size(t.upload)+' / ↓ '+size(t.download);
  $('httpDetail').textContent=h.requests+' 件 / 省略 '+(h.suppressed||0)+' 件';$('wsDetail').textContent='接続中 '+w.active+' / 累計 '+w.connections;
@@ -95,24 +126,37 @@ function meters(){if(!stats)return;const h=stats.http,w=stats.ws,t=stats.total;
  $('measureDetails').textContent='HTTP：利用者→プロキシ '+size(h.client_rx)+' / プロキシ→利用者 '+size(h.client_tx)+' / 配信元→プロキシ '+size(h.upstream_rx)+' / プロキシ→配信元 '+size(h.upstream_tx)+'\nWebSocket：利用者→プロキシ '+size(w.client_rx)+' / プロキシ→利用者 '+size(w.client_tx)+' / 配信元→プロキシ '+size(w.upstream_rx)+' / プロキシ→配信元 '+size(w.upstream_tx)+'\nサーバー全体・外向き参考値：'+size(serverStats?.total?.outbound_reference)+'\n集計開始（UTC）：'+stats.started_at+'\n集計ID：'+(meterInfo?.group||'旧版/未取得')+' / サーバー：'+(meterInfo?.server||'旧版/未取得');
 }
 async function poll(){if(polling)return;polling=true;const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),6500);let more=false;
+ const requestedSite=currentOrigin(),pollStart=performance.now();let responseStatus=null,responseServer=null;
  try{
-  const r=await fetch(scope+'/__up/state?since='+cursor,{cache:'no-store',signal:controller.signal});
+  const r=await fetch(scope+'/__up/state?since='+cursor+(requestedSite?'&site='+encodeURIComponent(requestedSite):''),{cache:'no-store',signal:controller.signal});
+  responseStatus=r.status;responseServer=r.headers.get('X-SitePort-Server-ID');
   if(!r.ok)throw Error(r.status===410?'セッション切れ：プロキシのホームを再読み込みしてください':'ログAPI HTTP '+r.status);
   const data=await r.json();if(data.limits){const l=data.limits;$('limitStatus').textContent='直近60秒：'+l.pages+'/'+l.page_limit+'回・'+size(l.bytes)+' / '+size(l.byte_limit)+(l.retry_after?'（停止中・あと約'+l.retry_after+'秒）':'');}if(!Array.isArray(data.events)||!data.stats)throw Error('ログAPIの応答形式が違います。Pythonバックエンドを確認してください');
   if(epoch&&epoch!==data.server_id){cursor=0;records.clear();suppressed.clear();}epoch=data.server_id;
-  for(const e of data.events)add(e);cursor=data.cursor||cursor;meterInfo=data.meter_info||null;stats=data.client_stats||data.stats;serverStats=data.server_stats;if(!$('economy').disabled){economy=data.settings?.economy??true;$('economy').textContent='節約 '+(economy?'ON':'OFF');}more=data.events.length>=300;
+  for(const e of data.events)add(e);cursor=data.cursor||cursor;meterInfo=data.meter_info||null;stats=data.client_stats||data.stats;serverStats=data.server_stats;sessionMeterGroups=data.session_meter_groups||{};
+  if(data.site_meter?.origin===currentOrigin())siteStats=data.site_meter;
+  recordMeterSample({result:'ok',http_status:r.status,request_ms:Math.round(performance.now()-pollStart),server:data.server_id,group:meterInfo?.group||null,
+   meter_version:meterInfo?.version||'legacy',peer:meterInfo?.peer||null,forwarded_chain:meterInfo?.forwarded_chain||[],trust_proxy_headers:meterInfo?.trust_proxy_headers??null,
+   server_uptime_s:meterInfo?.server_uptime_s??null,client_bytes:stats.total.client_total,session_bytes:data.stats.total.client_total,server_bytes:serverStats?.total?.client_total??null,
+   rolling_bytes:data.limits?.bytes??null,rolling_pages:data.limits?.pages??null,site_origin:data.site_meter?.origin||null,site_bytes:data.site_meter?.stats?.total?.client_total??null,
+   session_meter_groups:sessionMeterGroups});
+  if(!$('economy').disabled){economy=data.settings?.economy??true;$('economy').textContent='節約 '+(economy?'ON':'OFF');}more=data.events.length>=300||(requestedSite!==currentOrigin());
   health('記録中 · '+new Date().toLocaleTimeString());meters();render();
- }catch(e){health('取得失敗 · '+(e.name==='AbortError'?'応答タイムアウト':e.message),true);}
+ }catch(e){recordMeterSample({result:'error',http_status:responseStatus,server:responseServer,request_ms:Math.round(performance.now()-pollStart),error:e.name==='AbortError'?'timeout':String(e.message).slice(0,200)});health('取得失敗 · '+(e.name==='AbortError'?'応答タイムアウト':e.message),true);}
  finally{clearTimeout(timeout);polling=false;if(more)setTimeout(poll,50);}
 }
-const output=()=>JSON.stringify({note:'HTTP body and WebSocket frame bytes only. TLS/TCP/IP, HTTP/upgrade headers, app/log API traffic, and direct browser traffic are excluded. Values reset when the server restarts; not provider billing measurements.',stats_scope:'client-ip-since-server-start',meter_info:meterInfo,stats,server_stats:serverStats,events:[...records.values()].map(({_order,...e})=>e)},null,2);
+const output=()=>JSON.stringify({note:'HTTP body and WebSocket frame bytes only. TLS/TCP/IP, HTTP/upgrade headers, app/log API traffic, and direct browser traffic are excluded. Values reset when the server restarts; not provider billing measurements.',stats_scope:'client-ip-since-server-start',meter_info:meterInfo,stats,server_stats:serverStats,site_meter:siteStats,meter_debug:meterDebug,session_meter_groups:sessionMeterGroups,events:[...records.values()].map(({_order,...e})=>e)},null,2);
 function textOutput(){
  const lines=['SitePort 読み込みログ・通信量','保存日時: '+new Date().toISOString(),'プロキシ: '+location.origin,'集計情報: '+JSON.stringify(meterInfo),
  '※ Cookie値・認証情報・会話本文は記録しません。ChatGPT入口のヘッダー詳細と入口エラーHTMLの伏せ字抜粋を含みます。共有前に確認してください。',
  '※ 通信量はHTTP本文とWebSocketフレームのみ。TLS/TCP/IP等を除く参考値です。サーバー再起動でリセットします。',
  '※ 表示中のフィルターに関係なく、現在保持しているログを保存します（最大2500件）。',
  'ログ接続状況: '+$('loghealth').textContent,'','=== 通信量（同じIPの累計・サーバー起動中） ===',stats?JSON.stringify(stats,null,2):'未取得',
- '','=== サーバー全体の通信量（参考） ===',serverStats?JSON.stringify(serverStats,null,2):'未取得','','=== イベント ==='];
+ '','=== サーバー全体の通信量（参考） ===',serverStats?JSON.stringify(serverStats,null,2):'未取得',
+ '','=== 現在のサイト累計（宛先が同一オリジンのHTTP/WSSのみ） ===',siteStats?JSON.stringify(siteStats,null,2):'未取得/未選択',
+ '','=== 計器デバッグ：異常記録 ===',...meterDebug.anomalies.map(row=>JSON.stringify(row)),
+ '','=== 計器デバッグ：取得履歴（最大300件） ===',...meterDebug.samples.map(row=>JSON.stringify(row)),
+ '','=== このセッションの通信加算先 ===',JSON.stringify(sessionMeterGroups,null,2),'','=== イベント ==='];
  for(const {_order,...e} of [...records.values()].sort((a,b)=>a._order-b._order)){
   lines.push('['+(e.time||'時刻不明')+'] '+(e.kind||'event')+'  status='+(e.status??'—')+(e.ms!==undefined?'  '+e.ms+' ms':''),e.url||'');
   for(const [k,v] of Object.entries(e))if(!['time','kind','status','ms','url'].includes(k))lines.push('  '+k+': '+(typeof v==='object'?JSON.stringify(v):String(v)));

@@ -78,6 +78,8 @@ SERVER_STATS = new_stats()
 # Shared by sessions: page reloads/cookie deletion do not reset client totals.
 # Bound memory without evicting existing totals; excess keys share an overflow bucket.
 CLIENT_STATS = {}
+SITE_STATS = {}
+BOOT_MONOTONIC = time.monotonic()
 
 
 def client_stats_for(key):
@@ -89,7 +91,48 @@ def client_stats_for(key):
         return CLIENT_STATS[key]
 
 
-def account(sid, protocol, *, _client_stats=None, **deltas):
+
+def meter_fingerprint(value):
+    return hashlib.blake2s(str(value).encode(), key=SERVER_ID.encode(), digest_size=8).hexdigest()
+
+
+def meter_identity(peer, forwarded, key):
+    chain=[]
+    for value in forwarded.split(',')[:16]:
+        try:
+            normalized=client_ip(str(ipaddress.ip_address(value.strip())))
+            chain.append(meter_fingerprint(normalized))
+        except ValueError:
+            chain.append('[invalid]')
+    return {'server':SERVER_ID,'group':meter_fingerprint(key),'scope':'client-ip',
+            'version':'meter-debug-site-v1','peer':meter_fingerprint(client_ip(peer)),
+            'forwarded_chain':chain,'trust_proxy_headers':TRUST_PROXY,
+            'server_uptime_s':round(time.monotonic()-BOOT_MONOTONIC,2)}
+
+
+def site_origin(value):
+    try:
+        p=U.urlsplit(value)
+        if p.scheme not in ('http','https','ws','wss') or not p.hostname or p.username or p.password:return None
+        scheme={'ws':'http','wss':'https'}.get(p.scheme,p.scheme)
+        host=p.hostname.lower()
+        if ':' in host:host='['+host+']'
+        port=p.port
+        return scheme+'://'+host+(':'+str(port) if port and port!=(443 if scheme=='https' else 80) else '')
+    except ValueError:return None
+
+
+def site_stats_for(key, origin):
+    if not origin:return None
+    with LOCK:
+        pair=(key,origin)
+        if pair not in SITE_STATS:
+            if len(SITE_STATS)>=8192:return None
+            SITE_STATS[pair]=new_stats()
+        return SITE_STATS[pair]
+
+
+def account(sid, protocol, *, _client_stats=None, _site_stats=None, _meter_group=None, **deltas):
     with LOCK:
         state = SESSIONS.get(sid)
         targets = [SERVER_STATS]
@@ -98,6 +141,14 @@ def account(sid, protocol, *, _client_stats=None, **deltas):
         client = _client_stats if _client_stats is not None else (state.get('client_stats') if state else None)
         if client is not None:
             targets.append(client)
+        if _site_stats is not None:
+            targets.append(_site_stats)
+        if state is not None and _meter_group:
+            paths=state.setdefault('meter_paths',{})
+            group=_meter_group if _meter_group in paths or len(paths)<32 else '[overflow]'
+            row=paths.setdefault(group,{'http_client_bytes':0,'ws_client_bytes':0,'http_requests':0})
+            row[protocol+'_client_bytes']+=int(deltas.get('client_rx',0))+int(deltas.get('client_tx',0))
+            if protocol=='http':row['http_requests']+=int(deltas.get('requests',0))
         for stats in targets:
             for key, amount in deltas.items():
                 stats[protocol][key] += int(amount)
@@ -484,6 +535,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', cache)
         self.send_header('Connection', 'close')
+        self.send_header('X-SitePort-Server-ID', SERVER_ID)
         for k, v in extra: self.send_header(k, v)
         self.end_headers()
         sent = 0
@@ -504,7 +556,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def account(self, protocol, **deltas):
         # Capture the request/WS connection's meter, not the session creator's IP.
-        account(self.sid, protocol, _client_stats=self.client_meter, **deltas)
+        account(self.sid, protocol, _client_stats=self.client_meter,
+                _site_stats=getattr(self,'site_meter',None), _meter_group=self.meter_group, **deltas)
 
     def session(self):
         self.original_path = self.path
@@ -535,6 +588,7 @@ class Handler(BaseHTTPRequestHandler):
                 del SESSIONS[candidate]
             self.sid, self.state = sid, SESSIONS[sid]
             self.client_meter = client_stats_for(self.rate_key)
+            self.meter_group = meter_fingerprint(self.rate_key)
 
     def target(self):
         target = unproxy(self.path)
@@ -592,15 +646,20 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, json.dumps({'economy': self.state['economy']}).encode(), 'application/json')
             return
         if path == '/__up/state':
-            since = max(0, int(U.parse_qs(U.urlsplit(self.path).query).get('since', ['0'])[0]))
+            query=U.parse_qs(U.urlsplit(self.path).query)
+            since = max(0, int(query.get('since', ['0'])[0]))
+            selected_site=site_origin(query.get('site',[''])[0])
+            selected_stats=site_stats_for(self.rate_key,selected_site)
             with LOCK:
                 entries = [e for e in self.state['events'] if e['id'] > since][:300]
                 cursor = entries[-1]['id'] if entries else since
                 payload = {'limits': LIMITER.snapshot(self.rate_key), 'settings': {'economy': self.state.get('economy', True)}, 'server_id': SERVER_ID, 'cursor': cursor, 'events': entries,
                            'stats': stats_snapshot(self.state['stats']), 'client_stats': stats_snapshot(client_stats_for(self.rate_key)),
                            'stats_scope': 'client-ip-since-server-start',
-                           'meter_info': {'server': SERVER_ID, 'group': hashlib.blake2s(self.rate_key.encode(), key=SERVER_ID.encode(), digest_size=8).hexdigest(),
-                                          'scope': 'client-ip', 'version': 'request-meter-v2'},
+                           'meter_info': meter_identity(self.client_address[0],self.headers.get('X-Forwarded-For',''),self.rate_key),
+                           'session_meter_groups': {k:dict(v) for k,v in self.state.get('meter_paths',{}).items()},
+                           'site_meter': {'origin':selected_site,'scope':'destination-origin',
+                                          'stats':stats_snapshot(selected_stats) if selected_stats is not None else None},
                            'server_stats': stats_snapshot(SERVER_STATS)}
             self.reply(200, json.dumps(payload, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
             return
@@ -613,6 +672,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._meter_response = True
         target = unwrap_google_link(self.target())
+        self.site_meter = site_stats_for(self.rate_key,site_origin(target))
         dest=self.headers.get('Sec-Fetch-Dest','')
         refpath=U.urlsplit(self.headers.get('Referer','')).path
         try: ref_is_page=bool(unproxy(refpath))
@@ -715,6 +775,7 @@ class Handler(BaseHTTPRequestHandler):
         if trace_id:
             event(self.sid, {'kind': 'http-trace-request', 'url': clean_url(target), 'trace_id': trace_id,
                              'message': '入口通信の受信/送信ヘッダー（秘密値は伏せ字、本文なし）',
+                             'meter_info': meter_identity(self.client_address[0],self.headers.get('X-Forwarded-For',''),self.rate_key),
                              **http_trace.request(self.command, target, self.headers.items(), headers, body)})
         pool_key=(self.sid,p.scheme,p.netloc)
         pool_eligible=self.command in ('GET','HEAD') and not body
