@@ -1,14 +1,43 @@
+// URL-safe Base64 wire transport. Full destination URL is one padded token.
+var SPB64=(()=>{
+ const wireOrigin=new URL(globalThis.location.href);
+ const enc=s=>{let b='';for(const x of new TextEncoder().encode(s))b+=String.fromCharCode(x);return btoa(b).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');};
+ const full=s=>{const t=enc(s);return t+'='.repeat((4-t.length%4)%4);};
+ const dec=s=>new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0)));
+ const unpack=value=>{try{
+  const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/([A-Za-z0-9_-]+)\/cA\/([A-Za-z0-9_-]{20,80})(\/.*)?$/);if(!m)return raw;
+  const o=new URL(dec(m[1]));if(!['http:','https:'].includes(o.protocol)||o.pathname!=='/'||o.search||o.hash||o.username||o.password)return raw;
+  let path,query;
+  if((m[3]||'').startsWith('/dQ/')){
+   const parts=m[3].slice(4).split('/');let t=new URL(dec(parts.shift()));if(t.origin!==o.origin||t.username||t.password)return raw;
+   if(parts.some(Boolean))t=new URL(parts.join('/'),t);if(t.origin!==o.origin)return raw;
+   path=t.pathname;query=t.search.slice(1);if(u.search)query+=(query?'&':'')+u.search.slice(1);
+  }else{
+   path=(m[3]||'/').split('/').map(x=>{if(!x)return '';try{return dec(x);}catch{return x;}}).join('/');
+   const q=new URLSearchParams(u.search);query=q.has('cQ')?dec(q.get('cQ')):'';q.delete('cQ');if(q.size)query+=(query?'&':'')+q.toString();
+  }
+  u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
+  u.pathname='/s/'+m[2]+'/p/'+o.protocol.slice(0,-1)+'/'+o.host+path;u.search=query?'?'+query:'';return u.href;
+ }catch{return String(value);}};
+ const pack=value=>{try{
+  const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);if(!m)return raw;
+  const o=m[2]+'://'+m[3],path=m[4]||'/',target=o+path+u.search;
+  u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
+  u.pathname='/'+enc(o)+'/cA/'+m[1]+'/dQ/'+full(target)+(path.endsWith('/')?'/':'');u.search='';return raw.startsWith('/')?u.pathname+u.hash:u.href;
+ }catch{return String(value);}};
+ return {enc,full,dec,pack,unpack,url:value=>new URL(unpack(value),globalThis.location.href)};
+})();
 if(typeof window==='undefined'&&typeof ServiceWorkerGlobalScope!=='undefined'){
 // A path-scoped nested worker. This is compatibility isolation, not an origin security boundary.
 (()=>{
  'use strict';
- const g=globalThis,NativeURL=URL,realLocation=new NativeURL(g.location.href),realOrigin=realLocation.origin;
+ const g=globalThis,NativeURL=URL,realLocation=new NativeURL(SPB64.unpack(g.location.href)),realOrigin=realLocation.origin;
  const match=realLocation.pathname.match(/^(\/s\/[A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)\/__cpa\.sw\.js$/);
  if(!match)throw Error('Unsupported nested worker path');
  const session=match[1],prefix=session+'/p/'+match[2]+'/'+match[3],virtualOrigin=match[2]+'://'+match[3];
- const unroute=value=>{try{const u=new NativeURL(value,realLocation),m=u.origin===realOrigin&&u.pathname.match(/^\/s\/[A-Za-z0-9_-]{20,80}\/p\/(https?)\/([^/]+)(\/.*)?$/);return m?m[1]+'://'+m[2]+(m[3]||'/')+u.search+u.hash:u.href;}catch{return value;}};
+ const unroute=value=>{try{const u=new NativeURL(SPB64.unpack(value),realLocation),m=u.origin===realOrigin&&u.pathname.match(/^\/s\/[A-Za-z0-9_-]{20,80}\/p\/(https?)\/([^/]+)(\/.*)?$/);return m?m[1]+'://'+m[2]+(m[3]||'/')+u.search+u.hash:u.href;}catch{return value;}};
  const virtualLocation=new NativeURL(unroute(realLocation.href));
- const route=value=>{const u=new NativeURL(String(value),virtualLocation);if(!['http:','https:'].includes(u.protocol))throw Error('Unsupported nested worker URL');if(u.origin===realOrigin&&(u.pathname.startsWith(session+'/p/')||u.pathname.startsWith(session+'/__up/')))return u.href;return realOrigin+session+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash;};
+ const route=value=>{const u=new NativeURL(SPB64.unpack(String(value)),virtualLocation);if(!['http:','https:'].includes(u.protocol))throw Error('Unsupported nested worker URL');if(u.origin===realOrigin&&(u.pathname.startsWith(session+'/p/')||u.pathname.startsWith(session+'/__up/')))return SPB64.pack(u.href);return SPB64.pack(realOrigin+session+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash);};
  const nativeFetch=g.fetch.bind(g),nativeListen=g.addEventListener.bind(g);
  const requestURL=Object.getOwnPropertyDescriptor(Request.prototype,'url').get;
  const responseURL=Object.getOwnPropertyDescriptor(Response.prototype,'url').get;
@@ -19,7 +48,7 @@ if(typeof window==='undefined'&&typeof ServiceWorkerGlobalScope!=='undefined'){
  Object.defineProperty(g,'origin',{configurable:true,writable:true,value:virtualOrigin});
  // Do not expose unrelated management/other-site clients to the upstream worker.
  const nativeClients=g.clients,getClient=nativeClients.get.bind(nativeClients),matchAll=nativeClients.matchAll.bind(nativeClients);
- const belongs=c=>{try{const u=new NativeURL(clientURL.call(c));return u.origin===realOrigin&&u.pathname.startsWith(prefix+'/');}catch{return false;}};
+ const belongs=c=>{try{const u=new NativeURL(SPB64.unpack(clientURL.call(c)));return u.origin===realOrigin&&u.pathname.startsWith(prefix+'/');}catch{return false;}};
  const wrapClient=c=>!c?c:new Proxy(c,{get(t,k){if(k==='url')return unroute(clientURL.call(t));if(k==='navigate')return u=>t.navigate(route(u)).then(wrapClient);const v=Reflect.get(t,k,t);return typeof v==='function'?v.bind(t):v;}});
  const clientsFacade={get:async id=>{const c=await getClient(id);return belongs(c)?wrapClient(c):undefined;},matchAll:async o=>(await matchAll(o)).filter(belongs).map(wrapClient),claim:nativeClients.claim.bind(nativeClients),openWindow:async u=>wrapClient(await nativeClients.openWindow(route(u)))};
  Object.defineProperty(g,'clients',{configurable:true,value:new Proxy(nativeClients,{get(t,k){if(k in clientsFacade)return clientsFacade[k];const v=Reflect.get(t,k,t);return typeof v==='function'?v.bind(t):v;}})});
@@ -35,7 +64,12 @@ if(typeof window==='undefined'&&typeof ServiceWorkerGlobalScope!=='undefined'){
  };
  g.addEventListener=(type,handler,...rest)=>nativeListen(type,function(event){
   if(type!=='fetch')return typeof handler==='function'?handler.call(this,event):handler.handleEvent(event);
-  if(!new NativeURL(requestURL.call(event.request)).pathname.startsWith(prefix+'/'))return;
+  const transportURL=new NativeURL(SPB64.unpack(requestURL.call(event.request)));
+  // A controlled Croxy page can create about:blank frames or blob workers.
+  // Their external resource requests must also reach Croxy's fetch handler;
+  // only unrelated local management/other-site paths are left untouched.
+  if(transportURL.origin===realOrigin&&!transportURL.pathname.startsWith(prefix+'/'))return;
+  if(!['http:','https:'].includes(transportURL.protocol))return;
   const request=proxyRequest(event.request),wrapped=new Proxy(event,{get(t,k){if(k==='request')return request;const v=Reflect.get(t,k,t);return typeof v==='function'?v.bind(t):v;}});
   return typeof handler==='function'?handler.call(this,wrapped):handler.handleEvent(wrapped);
  },...rest);
@@ -47,11 +81,17 @@ if(typeof window==='undefined'&&typeof ServiceWorkerGlobalScope!=='undefined'){
 const cfg=window.__UP_CONFIG__||{},initial=cfg.url;if(!initial)return;
 const origin=location.origin,scope=cfg.session?'/s/'+cfg.session:'';
 const strip=p=>p.replace(/^\/s\/[A-Za-z0-9_-]{20,80}(?=\/)/,'');
-const unroute=value=>{try{const u=new URL(String(value),location.href),p=strip(u.pathname);if(u.origin===origin){const m=p.match(/^\/p\/(https?)\/([^/]+)(\/.*)?$/);if(m)return m[1]+'://'+m[2]+(m[3]||'/')+u.search+u.hash;}}catch{}return null;};
+const unroute=value=>{try{const u=new URL(SPB64.unpack(String(value)),location.href),p=strip(u.pathname);if(u.origin===origin){const m=p.match(/^\/p\/(https?)\/([^/]+)(\/.*)?$/);if(m)return m[1]+'://'+m[2]+(m[3]||'/')+u.search+u.hash;}}catch{}return null;};
 let page=unroute(location.href)||initial;
 function route(value,ws=false){
  try{
   let raw=String(value);if(raw.startsWith('#'))return raw;
+  if(SPB64.unpack(raw)!==raw)return SPB64.pack(SPB64.unpack(raw));
+  // Internal control traffic is not destination content. Classify it before
+  // resolving relative URLs against Croxy's virtual destination origin.
+  if(scope&&raw.startsWith(scope+'/__up/'))return origin+raw;
+  try{const n=new URL(raw,location.href);if(n.origin===origin&&new RegExp('^/[A-Za-z0-9_-]+/bg/'+cfg.session+'$').test(n.pathname))return n.href;}catch{}
+  try{const control=new URL(raw,location.href);if(control.origin===origin&&control.pathname.startsWith(scope+'/__up/'))return control.href;}catch{}
   // Once inside a Croxy destination, preserve the second proxy hop. Do not
   // turn its ordinary destination links/APIs into direct SitePort requests.
   if(cfg.croxyBridge&&!ws){try{
@@ -81,24 +121,27 @@ function route(value,ws=false){
   }catch{}}
 
   const protocol=ws?(location.protocol==='https:'?'wss:':'ws:'):location.protocol;
-  if(scope&&raw.startsWith(scope+'/'))return protocol+'//'+location.host+raw;
-  if(raw.startsWith('/__up/')||raw.startsWith('/p/'))return protocol+'//'+location.host+scope+raw;
+  if(scope&&raw.startsWith(scope+'/'))return SPB64.pack(protocol+'//'+location.host+raw);
+  if(raw.startsWith('/__up/')||raw.startsWith('/p/'))return SPB64.pack(protocol+'//'+location.host+scope+raw);
   let u=new URL(raw,page);
   if(!['http:','https:','ws:','wss:'].includes(u.protocol))return raw;
   if(u.host===location.host){
-   if(scope&&u.pathname.startsWith(scope+'/'))return protocol+'//'+location.host+u.pathname+u.search+u.hash;
-   if(u.pathname.startsWith('/__up/')||u.pathname.startsWith('/p/'))return protocol+'//'+location.host+scope+u.pathname+u.search+u.hash;
+   if(scope&&u.pathname.startsWith(scope+'/'))return SPB64.pack(protocol+'//'+location.host+u.pathname+u.search+u.hash);
+   if(u.pathname.startsWith('/__up/')||u.pathname.startsWith('/p/'))return SPB64.pack(protocol+'//'+location.host+scope+u.pathname+u.search+u.hash);
    const b=new URL(page);u=new URL(u.pathname+u.search+u.hash,b.origin);
   }
-  if(['google.com','www.google.com','google.co.jp','www.google.co.jp'].includes(u.hostname)&&u.pathname==='/url'){
+  if(!cfg.croxyBridge&&['google.com','www.google.com','google.co.jp','www.google.co.jp'].includes(u.hostname)&&u.pathname==='/url'){
    const target=u.searchParams.get('url')||u.searchParams.get('q');
    if(target){try{const dest=new URL(target);if(['http:','https:'].includes(dest.protocol)&&!dest.username&&!dest.password)u=dest;}catch{}}
   }
   const scheme=['https:','wss:'].includes(u.protocol)?'https':'http';
-  return protocol+'//'+location.host+scope+'/p/'+scheme+'/'+u.host+(u.pathname||'/')+u.search+u.hash;
+  return SPB64.pack(protocol+'//'+location.host+scope+'/p/'+scheme+'/'+u.host+(u.pathname||'/')+u.search+u.hash);
  }catch{return String(value);}
 }
 const nativeFetch=window.fetch.bind(window);
+// Keep SitePort's own log/control channel outside both sets of site hooks.
+// This is not a security boundary; it only avoids recursive proxying/logging.
+try{Object.defineProperty(window,'__SITEPORT_NATIVE_TRANSPORT__',{value:{session:cfg.session,origin,fetch:nativeFetch,beacon:navigator.sendBeacon?.bind(navigator)},configurable:false});}catch{}
 window.fetch=function(input,init){
  const raw=typeof input==='string'||input instanceof URL?String(input):input.url;
  const u=route(raw);const h=new Headers(init?.headers||(input instanceof Request?input.headers:undefined));
@@ -122,8 +165,53 @@ const beacon=navigator.sendBeacon?.bind(navigator);if(beacon)navigator.sendBeaco
 const winOpen=window.open.bind(window);window.open=(u,...rest)=>winOpen(u?route(u):u,...rest);
 const urlAttrs=new Set(['src','href','action','poster','data-src','data-href','formaction','background']);
 const attr=Element.prototype.setAttribute,removeAttr=Element.prototype.removeAttribute;
+// Expose the gateway URL, not SitePort's transport path, to Croxy's own DOM
+// virtualization. Otherwise it tries to proxy the local management origin.
+if(cfg.croxyTransport==='minimal-v1'){
+ const getAttribute=Element.prototype.getAttribute;
+ Element.prototype.getAttribute=function(k){const v=getAttribute.call(this,k);if(v!==null&&String(k).toLowerCase()==='nonce'&&typeof this.nonce==='string')return this.nonce;return v!==null&&!v.startsWith('#')&&urlAttrs.has(String(k).toLowerCase())?(unroute(v)||v):v;};
+}
+// Dynamic CSS and responsive image properties bypass setAttribute/src hooks.
+const cssTransport=value=>typeof value!=='string'?value:value.replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi,(all,q,u)=>'url('+q+route(u)+q+')');
+const srcsetTransport=value=>String(value).startsWith('data:')?value:String(value).split(',').map(x=>{const p=x.trim().split(/\s+/);if(p[0])p[0]=route(p[0]);return p.join(' ');}).join(', ');
+for(const C of [HTMLImageElement,HTMLSourceElement]){
+ const d=Object.getOwnPropertyDescriptor(C.prototype,'srcset');if(d?.set&&d.configurable)Object.defineProperty(C.prototype,'srcset',{...d,set(v){return d.set.call(this,srcsetTransport(v));}});
+}
+for(const key of Object.getOwnPropertyNames(CSSStyleDeclaration.prototype)){
+ const d=Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype,key);if(d?.set&&d.configurable)Object.defineProperty(CSSStyleDeclaration.prototype,key,{...d,set(v){return d.set.call(this,cssTransport(v));}});
+}
+const cssSet=CSSStyleDeclaration.prototype.setProperty;
+CSSStyleDeclaration.prototype.setProperty=function(k,v,...rest){return cssSet.call(this,k,cssTransport(v),...rest);};
+for(const key of ['insertRule','replace','replaceSync']){
+ const fn=CSSStyleSheet.prototype[key];if(fn)CSSStyleSheet.prototype[key]=function(v,...rest){return fn.call(this,cssTransport(v),...rest);};
+}
+// Blink exposes most named CSS properties directly on style instances.
+// Preserve native receiver branding while routing their assigned URL values.
+const styleFacades=new WeakMap();
+for(const name of ['HTMLElement','SVGElement','CSSStyleRule','CSSKeyframeRule','CSSPageRule']){
+ const C=window[name],d=C&&Object.getOwnPropertyDescriptor(C.prototype,'style');if(!d?.get||!d.configurable)continue;
+ Object.defineProperty(C.prototype,'style',{...d,get(){const native=d.get.call(this);let facade=styleFacades.get(native);if(!facade){facade=new Proxy(native,{get(t,k){const v=Reflect.get(t,k,t);return typeof v==='function'?v.bind(t):v;},set(t,k,v){return Reflect.set(t,k,cssTransport(v),t);}});styleFacades.set(native,facade);}return facade;},...(d.set?{set(v){return d.set.call(this,cssTransport(v));}}:{})});
+}
+// Parse markup in an inert template before insertion, so images created by
+// SDK innerHTML/insertAdjacentHTML do not start an unproxied request first.
+const inner=Object.getOwnPropertyDescriptor(Element.prototype,'innerHTML');
+function htmlTransport(value){
+ if(typeof value!=='string'||!/(?:src|href|srcset|style|poster|action|background)\s*=|<style\b/i.test(value))return value;
+ const template=document.createElement('template');inner.set.call(template,value);
+ for(const node of template.content.querySelectorAll('*')){
+  for(const a of [...node.attributes]){const key=a.name.toLowerCase();if(urlAttrs.has(key))attr.call(node,a.name,route(a.value));else if(['srcset','imagesrcset'].includes(key))attr.call(node,a.name,srcsetTransport(a.value));else if(key==='style')attr.call(node,a.name,cssTransport(a.value));}
+  if(node.localName==='style')node.textContent=cssTransport(node.textContent);
+ }
+ return inner.get.call(template);
+}
+for(const [proto,key] of [[Element.prototype,'innerHTML'],[Element.prototype,'outerHTML'],[ShadowRoot.prototype,'innerHTML']]){
+ const d=Object.getOwnPropertyDescriptor(proto,key);if(d?.set&&d.configurable)Object.defineProperty(proto,key,{...d,set(v){return d.set.call(this,this.namespaceURI&&this.namespaceURI!=='http://www.w3.org/1999/xhtml'?v:htmlTransport(v));}});
+}
+const adjacent=Element.prototype.insertAdjacentHTML;
+Element.prototype.insertAdjacentHTML=function(where,value){return adjacent.call(this,where,this.namespaceURI==='http://www.w3.org/1999/xhtml'?htmlTransport(value):value);};
 const frameAllow="fullscreen *; autoplay *; gamepad *; clipboard-write 'self'";
 function relaxFrame(frame){
+ if(cfg.croxyTransport==='minimal-v1')return; // Croxy owns its nested-frame policy.
  for(const key of ['sandbox','csp','credentialless'])if(frame.hasAttribute(key))removeAttr.call(frame,key);
  if(frame.getAttribute('allow')!==frameAllow)attr.call(frame,'allow',frameAllow);
  if(!frame.hasAttribute('allowfullscreen'))attr.call(frame,'allowfullscreen','');
@@ -131,10 +219,12 @@ function relaxFrame(frame){
 Element.prototype.setAttribute=function(k,v){
  const key=String(k).toLowerCase();
  if(this.localName==='iframe'){
-  if(['sandbox','csp','credentialless'].includes(key)){removeAttr.call(this,key);return;}
-  if(key==='allow')v=frameAllow;
+  if(cfg.croxyTransport!=='minimal-v1'){
+   if(['sandbox','csp','credentialless'].includes(key)){removeAttr.call(this,key);return;}
+   if(key==='allow')v=frameAllow;
+  }
  }
- return attr.call(this,k,urlAttrs.has(key)?route(v):v);
+ return attr.call(this,k,key==='style'?cssTransport(v):['srcset','imagesrcset'].includes(key)?srcsetTransport(v):urlAttrs.has(key)?route(v):v);
 };
 const frameObserver=new MutationObserver(records=>{
  for(const r of records){
@@ -146,12 +236,13 @@ frameObserver.observe(document,{subtree:true,childList:true,attributes:true,attr
 document.querySelectorAll('iframe').forEach(relaxFrame);
 for(const [name,prop] of [['HTMLImageElement','src'],['HTMLScriptElement','src'],['HTMLLinkElement','href'],['HTMLIFrameElement','src'],['HTMLMediaElement','src'],['HTMLSourceElement','src'],['HTMLVideoElement','poster'],['HTMLAnchorElement','href'],['HTMLFormElement','action']]){
  const C=window[name],d=C&&Object.getOwnPropertyDescriptor(C.prototype,prop);if(!d?.set||!d.configurable)continue;
- Object.defineProperty(C.prototype,prop,{...d,set(v){return d.set.call(this,route(v));}});
+ Object.defineProperty(C.prototype,prop,{...d,...(cfg.croxyTransport==='minimal-v1'&&d.get?{get(){const v=d.get.call(this);return unroute(v)||v;}}:{}),set(v){return d.set.call(this,route(v));}});
 }
 document.addEventListener('click',e=>{const a=e.target?.closest?.('a[href]');if(!a)return;const h=a.getAttribute('href');if(h&&h[0]!=='#')attr.call(a,'href',route(h));if(a.target==='_top'||a.target==='_parent')a.target='_self';},true);
 // Basic Google search uses a normal full-page GET. Avoid dependence on the
 // original site's location-sensitive search SDK; never solve/skip challenge pages.
 function plainGoogleSearch(field){
+ if(cfg.croxyBridge)return false; // Leave Google semantics to Croxy.
  const base=new URL(page);
  if(!['google.com','www.google.com','google.co.jp','www.google.co.jp'].includes(base.hostname)||!['/','/search','/webhp'].includes(base.pathname))return false;
  const form=field?.tagName==='FORM'?field:field?.form;
@@ -187,7 +278,7 @@ try{if(navigator.serviceWorker){
  container.register=()=>Promise.reject(new Error('Service worker registration is disabled in this experimental shared-origin proxy'));
  if(cfg.croxyBridge){
   let finishReady;const pendingReady=new Promise(resolve=>finishReady=resolve);
-  const mappedRoot=origin+scope+'/p/'+new URL(page).protocol.slice(0,-1)+'/'+new URL(page).host+'/';
+  const mappedRoot=new URL('../',SPB64.pack(origin+scope+'/p/'+new URL(page).protocol.slice(0,-1)+'/'+new URL(page).host+'/')).href;
   const waitActive=registration=>new Promise(resolve=>{if(registration.active)return resolve(registration);const worker=registration.installing||registration.waiting;if(worker)worker.addEventListener('statechange',()=>{if(worker.state==='activated')resolve(registration);});});
   Object.defineProperty(container,'ready',{configurable:true,get:()=>getRegistration(mappedRoot).then(r=>r&&registrationScope.call(r)===mappedRoot?waitActive(r):pendingReady)});
   container.getRegistration=async u=>{const r=await getRegistration(u?route(u):mappedRoot);return r&&registrationScope.call(r)===mappedRoot?r:undefined;};
@@ -207,16 +298,16 @@ try{if(navigator.serviceWorker){
 }}catch{}
 // Keep Croxy's root-relative Location assignments inside the proxy.
 if(cfg.croxyBridge&&window.navigation)window.navigation.addEventListener('navigate',e=>{
- if(!e.cancelable)return;const u=new URL(e.destination.url);if(!['http:','https:'].includes(u.protocol))return;
- if(u.origin===origin&&(u.pathname.startsWith(scope+'/p/')||u.pathname.startsWith(scope+'/__up/')))return;
+ if(!e.cancelable)return;const u=SPB64.url(e.destination.url);if(!['http:','https:'].includes(u.protocol))return;
+ if(u.origin===origin&&(u.pathname.startsWith(scope+'/p/')||u.pathname.startsWith(scope+'/__up/')||new RegExp('^/[A-Za-z0-9_-]+/bg/'+cfg.session+'$').test(u.pathname)))return;
  const mapped=route(u.href);if(mapped!==u.href){e.preventDefault();location.assign(mapped);}
 });
 // Count explicit navigations of the displayed page, not nested advertising frames.
 let primaryFrame=false;try{primaryFrame=parent!==window&&parent.document.getElementById('page')?.contentWindow===window;}catch{}
-const userNavigation=value=>{const target=unroute(route(value))||new URL(value,page).href,bytes=new TextEncoder().encode(target);return origin+scope+'/__up/navigate/'+btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');};
+const userNavigation=value=>{const target=unroute(route(value))||new URL(value,page).href,bytes=new TextEncoder().encode(target);return origin+'/'+btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')+'/bg/'+cfg.session;};
 if(primaryFrame){
- document.addEventListener('click',e=>{const a=e.target?.closest?.('a[href]');if(!e.isTrusted||e.defaultPrevented||!a||a.hasAttribute('download'))return;const h=a.getAttribute('href');if(!h||h.startsWith('#')||!['','_self','_top','_parent'].includes(a.target))return;try{const u=new URL(h,location.href);if(!['http:','https:'].includes(u.protocol)||u.pathname.startsWith(scope+'/__up/navigate/'))return;attr.call(a,'href',userNavigation(u.href));}catch{}},false);
- document.addEventListener('submit',e=>{if(!e.isTrusted||e.defaultPrevented)return;const f=e.target;if(!f?.action||!['','_self','_top','_parent'].includes(f.target))return;try{if(!new URL(f.action).pathname.startsWith(scope+'/__up/navigate/'))attr.call(f,'action',userNavigation(f.action));}catch{}},false);
+ document.addEventListener('click',e=>{const a=e.target?.closest?.('a[href]');if(!e.isTrusted||e.defaultPrevented||!a||a.hasAttribute('download'))return;const h=a.getAttribute('href');if(!h||h.startsWith('#')||!['','_self','_top','_parent'].includes(a.target))return;try{const u=new URL(h,location.href);if(!['http:','https:'].includes(u.protocol)||(u.pathname.startsWith(scope+'/__up/navigate/')||u.pathname.endsWith('/bg/'+cfg.session)))return;attr.call(a,'href',userNavigation(u.href));}catch{}},false);
+ document.addEventListener('submit',e=>{if(!e.isTrusted||e.defaultPrevented)return;const f=e.target;if(!f?.action||!['','_self','_top','_parent'].includes(f.target))return;try{if(!new URL(f.action).pathname.startsWith(scope+'/__up/navigate/')&&!new URL(f.action).pathname.endsWith('/bg/'+cfg.session))attr.call(f,'action',userNavigation(f.action));}catch{}},false);
 }
 
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',announce,{once:true});else announce();
@@ -226,9 +317,9 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 (()=>{
  const cfg=window.__UP_CONFIG__;if(!cfg?.croxyBridge)return;
  const realWindow=window,realOrigin=location.origin,scope='/s/'+cfg.session;
- const unroute=value=>{try{const u=new URL(value,location.href),m=u.origin===realOrigin&&u.pathname.match(/^\/s\/[^/]+\/p\/(https?)\/([^/]+)(\/.*)?$/);return m?m[1]+'://'+m[2]+(m[3]||'/')+u.search+u.hash:null;}catch{return null;}};
+ const unroute=value=>{try{const u=new URL(SPB64.unpack(value),location.href),m=u.origin===realOrigin&&u.pathname.match(/^\/s\/[^/]+\/p\/(https?)\/([^/]+)(\/.*)?$/);return m?m[1]+'://'+m[2]+(m[3]||'/')+u.search+u.hash:null;}catch{return null;}};
  const current=()=>new URL(unroute(realWindow.location.href)||cfg.url);
- const route=value=>{const u=new URL(String(value),current());if(u.origin===realOrigin&&u.pathname.startsWith(scope+'/'))return u.href;return realOrigin+scope+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash;};
+ const route=value=>{const u=new URL(SPB64.unpack(String(value)),current());if(u.origin===realOrigin&&u.pathname.startsWith(scope+'/'))return SPB64.pack(u.href);return SPB64.pack(realOrigin+scope+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash);};
  const virtualLocation=new Proxy({},{get(t,k){if(k==='assign')return u=>realWindow.location.assign(route(u));if(k==='replace')return u=>realWindow.location.replace(route(u));if(k==='reload')return ()=>realWindow.location.reload();if(k===Symbol.toPrimitive||k==='toString'||k==='valueOf')return ()=>current().href;return current()[k];},set(t,k,v){const u=current();u[k]=v;realWindow.location.assign(route(u));return true;}});
  const virtualDocument=document;
  let virtualWindow;

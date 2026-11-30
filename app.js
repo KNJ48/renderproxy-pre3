@@ -1,6 +1,36 @@
+// URL-safe Base64 wire transport. Full destination URL is one padded token.
+var SPB64=(()=>{
+ const wireOrigin=new URL(globalThis.location.href);
+ const enc=s=>{let b='';for(const x of new TextEncoder().encode(s))b+=String.fromCharCode(x);return btoa(b).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');};
+ const full=s=>{const t=enc(s);return t+'='.repeat((4-t.length%4)%4);};
+ const dec=s=>new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0)));
+ const unpack=value=>{try{
+  const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/([A-Za-z0-9_-]+)\/cA\/([A-Za-z0-9_-]{20,80})(\/.*)?$/);if(!m)return raw;
+  const o=new URL(dec(m[1]));if(!['http:','https:'].includes(o.protocol)||o.pathname!=='/'||o.search||o.hash||o.username||o.password)return raw;
+  let path,query;
+  if((m[3]||'').startsWith('/dQ/')){
+   const parts=m[3].slice(4).split('/');let t=new URL(dec(parts.shift()));if(t.origin!==o.origin||t.username||t.password)return raw;
+   if(parts.some(Boolean))t=new URL(parts.join('/'),t);if(t.origin!==o.origin)return raw;
+   path=t.pathname;query=t.search.slice(1);if(u.search)query+=(query?'&':'')+u.search.slice(1);
+  }else{
+   path=(m[3]||'/').split('/').map(x=>{if(!x)return '';try{return dec(x);}catch{return x;}}).join('/');
+   const q=new URLSearchParams(u.search);query=q.has('cQ')?dec(q.get('cQ')):'';q.delete('cQ');if(q.size)query+=(query?'&':'')+q.toString();
+  }
+  u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
+  u.pathname='/s/'+m[2]+'/p/'+o.protocol.slice(0,-1)+'/'+o.host+path;u.search=query?'?'+query:'';return u.href;
+ }catch{return String(value);}};
+ const pack=value=>{try{
+  const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);if(!m)return raw;
+  const o=m[2]+'://'+m[3],path=m[4]||'/',target=o+path+u.search;
+  u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
+  u.pathname='/'+enc(o)+'/cA/'+m[1]+'/dQ/'+full(target)+(path.endsWith('/')?'/':'');u.search='';return raw.startsWith('/')?u.pathname+u.hash:u.href;
+ }catch{return String(value);}};
+ return {enc,full,dec,pack,unpack,url:value=>new URL(unpack(value),globalThis.location.href)};
+})();
 (()=>{
 'use strict';
 const $=id=>document.getElementById(id),sid=window.__SITEPORT_SESSION__,scope='/s/'+sid;
+const managementFetch=window.fetch.bind(window);
 let current='',polling=false,cursor=0,epoch='',stats=null,serverStats=null,meterInfo=null,siteStats=null,sessionMeterGroups={},toastTimer,localSequence=0;
 let cacheReady=Promise.resolve(),cacheBusy=false;
 function cacheMessage(type){return new Promise((resolve,reject)=>{const worker=navigator.serviceWorker?.controller;if(!worker)return reject(Error('未接続'));const channel=new MessageChannel(),timer=setTimeout(()=>reject(Error('応答なし')),8000);channel.port1.onmessage=e=>{clearTimeout(timer);resolve(e.data);};worker.postMessage({type},[channel.port2]);});}
@@ -40,7 +70,7 @@ document.addEventListener('fullscreenchange',()=>{if(gameFull&&nativeFull&&!docu
 const fullEscape=e=>{if(e.key==='Escape'&&gameFull)leaveFullscreen();};
 document.addEventListener('keydown',fullEscape);
 $('page').addEventListener('load',()=>{try{$('page').contentDocument?.addEventListener('keydown',fullEscape);}catch{}});
-function navigationURL(value){const bytes=new TextEncoder().encode(value);return scope+'/__up/navigate/'+btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
+function navigationURL(value){const bytes=new TextEncoder().encode(value);return '/'+btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')+'/bg/'+sid;}
 async function open(value){let u;try{value=value.trim();if(!/^https?:\/\//i.test(value))value='https://'+value;u=new URL(value);if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw 0;}catch{toast('HTTP/HTTPSのURLを入力してください');return;}
  await cacheReady;
  const sequence=await prepareLoadMeter(u.href);if(sequence===null||sequence!==loadSequence)return;
@@ -58,7 +88,7 @@ $('googleForm').onsubmit=e=>{
 };
 $('standalone').onclick=()=>{
  if(!current)return;
- try{const u=new URL(current);window.open(scope+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash,'_blank','noopener,noreferrer');}
+ try{const u=new URL(current);window.open(SPB64.pack(scope+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash),'_blank','noopener,noreferrer');}
  catch{toast('単独表示のURLを作れませんでした');}
 };
 $('linkbtn').onclick=()=>{
@@ -78,7 +108,19 @@ $('reload').onclick=async()=>{if(!current)return;const target=current,sequence=a
 $('page').addEventListener('load',()=>{if(current)$('status').textContent='ページ応答あり · '+current;poll();});
 $('logbtn').onclick=()=>{$('logs').hidden=!$('logs').hidden;render();poll();};$('closelog').onclick=()=>$('logs').hidden=true;$('filter').oninput=render;$('refreshlog').onclick=()=>poll();
 window.addEventListener('message',e=>{
- if(e.origin!==location.origin||e.source!==$('page').contentWindow)return;
+ if(e.origin!==location.origin)return;
+ if(e.data?.type==='siteport:events'){
+  if(e.data.session!==sid||!Array.isArray(e.data.batch)||e.data.batch.length>100)return;
+  // Accept only this displayed frame or its descendants, never another tab.
+  const queue=[$('page').contentWindow];let belongs=false;
+  for(let i=0;i<queue.length&&i<64;i++){const w=queue[i];if(w===e.source){belongs=true;break;}try{for(let j=0;j<w.frames.length&&queue.length<64;j++)queue.push(w.frames[j]);}catch{}}
+  if(!belongs)return;
+  const body=JSON.stringify(e.data.batch);if(new TextEncoder().encode(body).length>262144)return;
+  managementFetch(scope+'/__up/events',{method:'POST',headers:{'Content-Type':'application/json'},body,signal:AbortSignal.timeout(6000)})
+   .then(r=>{e.ports[0]?.postMessage({status:r.status});}).catch(()=>{try{e.ports[0]?.postMessage({status:503});}catch{}});
+  return;
+ }
+ if(e.source!==$('page').contentWindow)return;
  if(e.data?.type==='siteport:log'){add(e.data.event);scheduleRender();return;}
  if(e.data?.type!=='siteport:page')return;
  if(loadVisit?.status==='preparing')return;
@@ -238,7 +280,7 @@ function meters(){renderSiteMeter();if(!stats)return;const h=stats.http,w=stats.
 async function poll(){if(polling)return;polling=true;const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),6500);let more=false;
  const requestedSite=currentOrigin(),pollStart=performance.now();let responseStatus=null,responseServer=null;
  try{
-  const r=await fetch(scope+'/__up/state?since='+cursor+(requestedSite?'&site='+encodeURIComponent(requestedSite):''),{cache:'no-store',signal:controller.signal});
+  const r=await fetch(scope+'/__up/state?since='+cursor+(requestedSite?'&site64='+SPB64.enc(requestedSite):''),{cache:'no-store',signal:controller.signal});
   responseStatus=r.status;responseServer=r.headers.get('X-SitePort-Server-ID');
   if(!r.ok)throw Error(r.status===410?'セッション切れ：プロキシのホームを再読み込みしてください':'ログAPI HTTP '+r.status);
   const data=await r.json();if(data.limits){const l=data.limits;$('limitStatus').textContent='直近60秒：'+l.pages+'/'+l.page_limit+'回・'+size(l.bytes)+' / '+size(l.byte_limit)+(l.retry_after?'（停止中・あと約'+l.retry_after+'秒）':'');}if(!Array.isArray(data.events)||!data.stats)throw Error('ログAPIの応答形式が違います。Pythonバックエンドを確認してください');

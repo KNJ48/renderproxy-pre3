@@ -1,15 +1,56 @@
+// URL-safe Base64 wire transport. Full destination URL is one padded token.
+var SPB64=(()=>{
+ const wireOrigin=new URL(globalThis.location.href);
+ const enc=s=>{let b='';for(const x of new TextEncoder().encode(s))b+=String.fromCharCode(x);return btoa(b).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');};
+ const full=s=>{const t=enc(s);return t+'='.repeat((4-t.length%4)%4);};
+ const dec=s=>new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0)));
+ const unpack=value=>{try{
+  const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/([A-Za-z0-9_-]+)\/cA\/([A-Za-z0-9_-]{20,80})(\/.*)?$/);if(!m)return raw;
+  const o=new URL(dec(m[1]));if(!['http:','https:'].includes(o.protocol)||o.pathname!=='/'||o.search||o.hash||o.username||o.password)return raw;
+  let path,query;
+  if((m[3]||'').startsWith('/dQ/')){
+   const parts=m[3].slice(4).split('/');let t=new URL(dec(parts.shift()));if(t.origin!==o.origin||t.username||t.password)return raw;
+   if(parts.some(Boolean))t=new URL(parts.join('/'),t);if(t.origin!==o.origin)return raw;
+   path=t.pathname;query=t.search.slice(1);if(u.search)query+=(query?'&':'')+u.search.slice(1);
+  }else{
+   path=(m[3]||'/').split('/').map(x=>{if(!x)return '';try{return dec(x);}catch{return x;}}).join('/');
+   const q=new URLSearchParams(u.search);query=q.has('cQ')?dec(q.get('cQ')):'';q.delete('cQ');if(q.size)query+=(query?'&':'')+q.toString();
+  }
+  u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
+  u.pathname='/s/'+m[2]+'/p/'+o.protocol.slice(0,-1)+'/'+o.host+path;u.search=query?'?'+query:'';return u.href;
+ }catch{return String(value);}};
+ const pack=value=>{try{
+  const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);if(!m)return raw;
+  const o=m[2]+'://'+m[3],path=m[4]||'/',target=o+path+u.search;
+  u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
+  u.pathname='/'+enc(o)+'/cA/'+m[1]+'/dQ/'+full(target)+(path.endsWith('/')?'/':'');u.search='';return raw.startsWith('/')?u.pathname+u.hash:u.href;
+ }catch{return String(value);}};
+ return {enc,full,dec,pack,unpack,url:value=>new URL(unpack(value),globalThis.location.href)};
+})();
 (()=>{
 'use strict';
 const config=window.__UP_CONFIG__||{},scope=config.session?'/s/'+config.session:'';
-const endpoint=scope+'/__up/events', rows=[], pending=[];let sequence=0,sending=false;
+const transport=window.__SITEPORT_NATIVE_TRANSPORT__;
+const ownTransport=transport?.session===config.session?transport:null;
+const endpoint=(ownTransport?.origin||location.origin)+scope+'/__up/events', rows=[], pending=[];let sequence=0,sending=false;
 const sid=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,8);
-const nativeFetch=window.fetch.bind(window);
-function redact(s){return String(s).replace(/\/s\/[A-Za-z0-9_-]{20,80}\//g,'/s/[session]/');}
-function clean(u){try{let x=new URL(String(u),location.href),p=x.pathname.replace(/^\/s\/[A-Za-z0-9_-]{20,80}(?=\/)/,'');const m=p.match(/^\/p\/(https?)\/([^/]+)(\/.*)?$/);if(x.host===location.host&&m)return m[1]+'://'+m[2]+(m[3]||'/');return redact(x.protocol==='blob:'?String(u):x.origin+x.pathname);}catch{return redact(String(u)).slice(0,500);}}
+const nativeFetch=window.fetch.bind(window),controlFetch=ownTransport?.fetch||nativeFetch;
+const controlBeacon=ownTransport?.beacon||navigator.sendBeacon?.bind(navigator);
+let management=null;try{if(window.top!==window&&window.top.__SITEPORT_SESSION__===config.session)management=window.top;}catch{}
+function relay(batch,signal){return new Promise((resolve,reject)=>{
+ const channel=new MessageChannel();let done=false;
+ const finish=(fn,value)=>{if(done)return;done=true;signal?.removeEventListener('abort',abort);channel.port1.close();fn(value);};
+ const abort=()=>finish(reject,Error('Log relay timed out'));
+ if(signal?.aborted)return abort();signal?.addEventListener('abort',abort,{once:true});
+ channel.port1.onmessage=e=>finish(resolve,{ok:e.data?.status>=200&&e.data?.status<300,status:e.data?.status});
+ management.postMessage({type:'siteport:events',session:config.session,batch},ownTransport?.origin||location.origin,[channel.port2]);
+});}
+function redact(s){return String(s).replace(/\/dQ\/[A-Za-z0-9_=-]+/g,'/dQ/[encoded-url]').replace(/\/[A-Za-z0-9_-]+\/bg\//g,'/[encoded-url]/bg/').replace(/\/s\/[A-Za-z0-9_-]{20,80}\//g,'/s/[session]/').replace(/\/(cA|bg)\/[A-Za-z0-9_-]{20,80}(?=\/|$|[?#])/g,'/$1/[session]');}
+function clean(u){try{let x=SPB64.url(new URL(String(u),location.href).href),p=x.pathname.replace(/^\/s\/[A-Za-z0-9_-]{20,80}(?=\/)/,'');const m=p.match(/^\/p\/(https?)\/([^/]+)(\/.*)?$/);if(x.host===location.host&&m)return m[1]+'://'+m[2]+(m[3]||'/');return redact(x.protocol==='blob:'?String(u):x.origin+x.pathname);}catch{return redact(String(u)).slice(0,500);}}
 function add(kind,url,info={}){const e={time:new Date().toISOString(),session:sid,client_event_id:sid+':'+(++sequence),kind,url:clean(url),...info};if(e.message)e.message=redact(e.message);if(e.stack)e.stack=redact(e.stack);rows.push(e);if(rows.length>2000)rows.shift();pending.push(e);if(pending.length>1500)pending.shift();try{if(parent!==window)parent.postMessage({type:'siteport:log',event:e},location.origin);}catch{}render();}
-async function flush(){if(sending||!pending.length)return;sending=true;const batch=pending.splice(0,50);const abort=new AbortController(),timeout=setTimeout(()=>abort.abort(),6000);try{const r=await nativeFetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(batch),signal:abort.signal});if(!r.ok)throw Error('Log receiver HTTP '+r.status);}catch{pending.unshift(...batch);if(pending.length>1500)pending.length=1500;}finally{clearTimeout(timeout);sending=false;}}
+async function flush(){if(sending||!pending.length)return;sending=true;const batch=pending.splice(0,50);const abort=new AbortController(),timeout=setTimeout(()=>abort.abort(),6000);try{const r=await (management?relay(batch,abort.signal):controlFetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(batch),signal:abort.signal}));if(!r.ok)throw Error('Log receiver HTTP '+r.status);}catch{pending.unshift(...batch);if(pending.length>1500)pending.length=1500;}finally{clearTimeout(timeout);sending=false;}}
 setInterval(flush,2000);
-window.addEventListener('pagehide',()=>{if(pending.length)navigator.sendBeacon(endpoint,new Blob([JSON.stringify(pending.splice(0,100))],{type:'application/json'}));});
+window.addEventListener('pagehide',()=>{if(!pending.length)return;const batch=pending.splice(0,100);if(management)management.postMessage({type:'siteport:events',session:config.session,batch},ownTransport?.origin||location.origin);else if(controlBeacon)controlBeacon(endpoint,new Blob([JSON.stringify(batch)],{type:'application/json'}));});
 window.fetch=async function(input,opts){const u=typeof input==='string'?input:input.url;const start=performance.now();try{const r=await nativeFetch(input,opts);add('fetch',u,{status:r.status,ms:Math.round(performance.now()-start)});return r;}catch(e){add('fetch-error',u,{message:String(e).slice(0,800)});throw e;}};
 const open=XMLHttpRequest.prototype.open,send=XMLHttpRequest.prototype.send;
 XMLHttpRequest.prototype.open=function(method,url,...args){this.__diagURL=url;this.__diagMethod=method;return open.call(this,method,url,...args);};

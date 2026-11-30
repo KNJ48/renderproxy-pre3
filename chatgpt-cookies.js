@@ -1,3 +1,32 @@
+// URL-safe Base64 wire transport. Full destination URL is one padded token.
+var SPB64=(()=>{
+ const wireOrigin=new URL(globalThis.location.href);
+ const enc=s=>{let b='';for(const x of new TextEncoder().encode(s))b+=String.fromCharCode(x);return btoa(b).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');};
+ const full=s=>{const t=enc(s);return t+'='.repeat((4-t.length%4)%4);};
+ const dec=s=>new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0)));
+ const unpack=value=>{try{
+  const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/([A-Za-z0-9_-]+)\/cA\/([A-Za-z0-9_-]{20,80})(\/.*)?$/);if(!m)return raw;
+  const o=new URL(dec(m[1]));if(!['http:','https:'].includes(o.protocol)||o.pathname!=='/'||o.search||o.hash||o.username||o.password)return raw;
+  let path,query;
+  if((m[3]||'').startsWith('/dQ/')){
+   const parts=m[3].slice(4).split('/');let t=new URL(dec(parts.shift()));if(t.origin!==o.origin||t.username||t.password)return raw;
+   if(parts.some(Boolean))t=new URL(parts.join('/'),t);if(t.origin!==o.origin)return raw;
+   path=t.pathname;query=t.search.slice(1);if(u.search)query+=(query?'&':'')+u.search.slice(1);
+  }else{
+   path=(m[3]||'/').split('/').map(x=>{if(!x)return '';try{return dec(x);}catch{return x;}}).join('/');
+   const q=new URLSearchParams(u.search);query=q.has('cQ')?dec(q.get('cQ')):'';q.delete('cQ');if(q.size)query+=(query?'&':'')+q.toString();
+  }
+  u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
+  u.pathname='/s/'+m[2]+'/p/'+o.protocol.slice(0,-1)+'/'+o.host+path;u.search=query?'?'+query:'';return u.href;
+ }catch{return String(value);}};
+ const pack=value=>{try{
+  const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);if(!m)return raw;
+  const o=m[2]+'://'+m[3],path=m[4]||'/',target=o+path+u.search;
+  u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
+  u.pathname='/'+enc(o)+'/cA/'+m[1]+'/dQ/'+full(target)+(path.endsWith('/')?'/':'');u.search='';return raw.startsWith('/')?u.pathname+u.hash:u.href;
+ }catch{return String(value);}};
+ return {enc,full,dec,pack,unpack,url:value=>new URL(unpack(value),globalThis.location.href)};
+})();
 (()=>{
 'use strict';
 const cfg=window.__UP_CONFIG__;
@@ -10,7 +39,7 @@ const encode=value=>btoa(String.fromCharCode(...new TextEncoder().encode(value))
 const decode=value=>new TextDecoder().decode(Uint8Array.from(atob(value),x=>x.charCodeAt(0)));
 values=parse(cfg.browserCookies);
 function documentURL(){
- const u=new URL(location.href),prefix=scope+'/p/https/'+original.host;
+ const u=SPB64.url(location.href),prefix=scope+'/p/https/'+original.host;
  return original.origin+(u.pathname.startsWith(prefix+'/')?u.pathname.slice(prefix.length):original.pathname);
 }
 function visibleWrite(raw){
@@ -40,7 +69,7 @@ try{Object.defineProperty(document,'cookie',{
  }
 });}catch{return;}
 function target(input){
- try{const u=new URL(typeof input==='string'||input instanceof URL?String(input):input.url,location.href);
+ try{const u=SPB64.url(new URL(typeof input==='string'||input instanceof URL?String(input):input.url,location.href).href);
  return u.origin===proxyOrigin&&u.pathname.startsWith(scope+'/p/https/'+original.host+'/');}catch{return false;}
 }
 function headers(input,init){

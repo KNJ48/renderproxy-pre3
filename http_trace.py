@@ -21,7 +21,8 @@ def safe_url(value):
     try:
         p=urlsplit(value)
         if p.scheme not in ('http','https') or not p.hostname:return '[redacted]'
-        path=re.sub(r'/s/[A-Za-z0-9_-]{20,80}(?=/|$)', '/s/[session]',p.path)
+        path=re.sub(r'/(cA|bg)/[A-Za-z0-9_-]{20,80}(?=/|$)',r'/\1/[session]',re.sub(r'/s/[A-Za-z0-9_-]{20,80}(?=/|$)', '/s/[session]',p.path))
+        path=re.sub(r'/dQ/[A-Za-z0-9_=-]+', '/dQ/[encoded-url]',re.sub(r'/[A-Za-z0-9_-]+/bg/', '/[encoded-url]/bg/',path))
         return urlunsplit((p.scheme,p.hostname+(':'+str(p.port) if p.port else ''),path,'',''))
     except ValueError:return '[redacted]'
 

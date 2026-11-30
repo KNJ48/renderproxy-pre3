@@ -178,12 +178,59 @@ class SessionExpired(ValueError):
     pass
 
 
+def b64encode_url(value):
+    return base64.urlsafe_b64encode(value.encode('utf-8')).decode('ascii').rstrip('=')
+
+
+def b64decode_url(value):
+    if not re.fullmatch(r'[A-Za-z0-9_-]*={0,2}',value):raise ValueError('Invalid Base64 path')
+    return base64.b64decode(value+'='*((-len(value))%4),altchars=b'-_',validate=True).decode('utf-8')
+
+
+def encode_transport(path):
+    p=U.urlsplit(path)
+    m=re.match(r'^/s/([A-Za-z0-9_-]{20,80})/p/(https?)/([^/]+)(/.*)?$',p.path)
+    if not m:return path
+    origin=m[2]+'://'+m[3]
+    target=origin+(m[4] or '/')+('?' + p.query if p.query else '')
+    token=base64.urlsafe_b64encode(target.encode('utf-8')).decode('ascii')
+    return '/'+b64encode_url(origin)+'/cA/'+m[1]+'/dQ/'+token+('/' if (m[4] or '/').endswith('/') else '')+('#'+p.fragment if p.fragment else '')
+
+
+
+def decode_transport(path):
+    p=U.urlsplit(path)
+    n=re.fullmatch(r'/([A-Za-z0-9_-]+)/bg/([A-Za-z0-9_-]{20,80})',p.path)
+    if n:return '/s/'+n[2]+'/__up/navigate/'+n[1]+('?' + p.query if p.query else '')
+    m=re.match(r'^/([A-Za-z0-9_-]+)/cA/([A-Za-z0-9_-]{20,80})(/.*)?$',p.path)
+    if not m:return path
+    origin=b64decode_url(m[1]);o=U.urlsplit(origin)
+    if o.scheme not in ('http','https') or not o.netloc or o.path not in ('','/') or o.query or o.fragment or o.username or o.password:raise ValueError('Invalid Base64 origin')
+    if (m[3] or '').startswith('/dQ/'):
+        parts=m[3][4:].split('/')
+        target=b64decode_url(parts.pop(0));t=U.urlsplit(target)
+        if U.urlunsplit((t.scheme,t.netloc,'','',''))!=U.urlunsplit((o.scheme,o.netloc,'','','')) or t.username or t.password:raise ValueError('Invalid Base64 target origin')
+        if parts and any(parts):
+            target=U.urljoin(target,'/'.join(parts));t=U.urlsplit(target)
+            if t.scheme!=o.scheme or t.netloc!=o.netloc:raise ValueError('Invalid Base64 target suffix')
+        query=t.query+('&' if t.query and p.query else '')+p.query
+        return '/s/'+m[2]+'/p/'+t.scheme+'/'+t.netloc+(t.path or '/')+('?' + query if query else '')+('#'+p.fragment if p.fragment else '')
+    tail='/'.join(b64decode_url(x) if x else '' for x in (m[3] or '/').split('/'))
+    if '?' in tail or '#' in tail or not tail.startswith('/'):raise ValueError('Invalid Base64 path')
+    fields=U.parse_qsl(p.query,keep_blank_values=True);encoded=[v for k,v in fields if k=='cQ']
+    if len(encoded)>1:raise ValueError('Invalid Base64 query')
+    query=b64decode_url(encoded[0]) if encoded else ''
+    extra=U.urlencode([(k,v) for k,v in fields if k!='cQ'])
+    if extra:query+=('&' if query else '')+extra
+    return '/s/'+m[2]+'/p/'+o.scheme+'/'+o.netloc+tail+('?' + query if query else '')+('#'+p.fragment if p.fragment else '')
+
+
 def scoped(path, sid=''):
-    return ('/s/' + sid if sid else '') + path
+    return encode_transport(('/s/' + sid if sid else '') + path)
 
 
 def strip_scope(path):
-    return re.sub(r'^/s/[A-Za-z0-9_-]{20,80}(?=/)', '', path)
+    return re.sub(r'^/s/[A-Za-z0-9_-]{20,80}(?=/)', '', decode_transport(path))
 
 HOP = {'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization',
        'proxy-authenticate', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host'}
@@ -335,6 +382,7 @@ def unwrap_google_link(value):
 
 
 def proxify(value, base, sid=""):
+    if value and decode_transport(value)!=value:return value
     if value and value.startswith(('/p/', '/__up/')):
         return scoped(value, sid)
     if not value or value.startswith(('#', 'data:', 'blob:', 'javascript:', 'mailto:', 'tel:', '/s/')):
@@ -360,11 +408,12 @@ def unproxy(path):
 
 
 def clean_url(url):
+    url=re.sub(r'/dQ/[A-Za-z0-9_=-]+', '/dQ/[encoded-url]',re.sub(r'/[A-Za-z0-9_-]+/bg/', '/[encoded-url]/bg/',url))
     try:
         p = U.urlsplit(url)
         if re.fullmatch(r'/(?:b/)?[A-Za-z0-9_-]{8,8192}={0,2}', p.path):
             return '[encoded-url]'
-        return U.urlunsplit((p.scheme, p.netloc, re.sub(r'/__up/navigate/[A-Za-z0-9_-]+={0,2}', '/__up/navigate/[encoded-url]', re.sub(r'/s/[A-Za-z0-9_-]{20,80}/', '/s/[session]/', p.path)), '', ''))
+        return U.urlunsplit((p.scheme, p.netloc, re.sub(r'/__up/navigate/[A-Za-z0-9_-]+={0,2}', '/__up/navigate/[encoded-url]', re.sub(r'/(cA|bg)/[A-Za-z0-9_-]{20,80}(?=/|$)', r'/\1/[session]', re.sub(r'/s/[A-Za-z0-9_-]{20,80}/', '/s/[session]/', p.path))), '', ''))
     except ValueError:
         return ''
 
@@ -375,7 +424,7 @@ def event(sid, record):
     with LOCK:
         EVENT_SEQ += 1
         record['id'] = EVENT_SEQ
-        record = {k: re.sub(r'/s/[A-Za-z0-9_-]{20,80}/', '/s/[session]/', v) if isinstance(v, str) else v for k, v in record.items()}
+        record = {k: re.sub(r'/dQ/[A-Za-z0-9_=-]+', '/dQ/[encoded-url]', re.sub(r'/[A-Za-z0-9_-]+/bg/', '/[encoded-url]/bg/',re.sub(r'/(cA|bg)/[A-Za-z0-9_-]{20,80}(?=/|$|[?#])', r'/\1/[session]', re.sub(r'/s/[A-Za-z0-9_-]{20,80}/', '/s/[session]/', v)))) if isinstance(v, str) else v for k, v in record.items()}
         s = SESSIONS.get(sid)
         if s:
             s['events'].append(record)
@@ -385,12 +434,13 @@ def event(sid, record):
             f.write(json.dumps(record, ensure_ascii=False) + '\n')
 
 
-def css_rewrite(text, base, sid=""):
+def css_rewrite(text, base, sid="", mapper=None):
+    mapper = mapper or proxify
     def sub(m):
         q = m.group(1) or ''
-        return 'url(' + q + proxify(m.group(2).strip(), base, sid) + q + ')'
+        return 'url(' + q + mapper(m.group(2).strip(), base, sid) + q + ')'
     text = re.sub(r'url\(\s*([\'"]?)([^)\'"\s]+)\1\s*\)', sub, text, flags=re.I)
-    return re.sub(r'(@import\s+)([\'"])([^\'"]+)\2', lambda m: m[1] + m[2] + proxify(m[3], base, sid) + m[2], text, flags=re.I)
+    return re.sub(r'(@import\s+)([\'"])([^\'"]+)\2', lambda m: m[1] + m[2] + mapper(m[3], base, sid) + m[2], text, flags=re.I)
 
 
 def js_rewrite(text, base, sid=""):
@@ -399,7 +449,7 @@ def js_rewrite(text, base, sid=""):
         if '${' in m[2]: return m[0]
         return m[1] + proxify(m[2], base, sid) + m[1]
     text = re.sub(r'([\'"`])(/(?:assets|libs|static|_next|build|dist)/[^\s\'"`\\]*)\1', literal, text)
-    text = re.sub(r'((?:\bfrom\s*|\bimport\s*\(?\s*))[\'"](/[^\'"\n]+)[\'"]', lambda m: m[1] + json.dumps(proxify(m[2], base, sid)), text)
+    text = re.sub(r'((?:\bfrom\s*|\bimport\s*\(?\s*))([\'"`])((?:/|\.\.?/)[^\'"`\n]+)\2', lambda m: m[0] if '${' in m[3] else m[1] + json.dumps(proxify(m[3].replace(' ', '%20'), base, sid)), text)
     # Preserve the previously tested MineFun compatibility adjustment.
     if U.urlsplit(base).hostname == 'minefun.io':
         text = text.replace('s_t=Kz===`minefun.io`||Kz.endsWith(`.minefun.io`)', 's_t=!0')
@@ -471,6 +521,83 @@ class Rewriter(HTMLParser):
     def handle_decl(self, text): self.out.append('<!' + text + '>')
 
 
+def croxy_proxify(value, base, sid=''):
+    if value and decode_transport(value)!=value:return value
+    """Transport-map an already proxied resource without unwrapping Google links."""
+    if not value or value.startswith(('#','data:','blob:','javascript:','mailto:','tel:','/s/')):return value
+    if value.startswith(('/p/','/__up/')):return scoped(value,sid)
+    try:
+        gateway=U.urlsplit(base)
+        fields=U.parse_qs(gateway.query)
+        token=(fields.get('__cpo') or [''])[0]
+        address=U.urljoin(base,html.unescape(value))
+        if token and token!='1':
+            original=base64.b64decode(token+'='*((-len(token))%4),validate=True).decode('ascii')
+            op=U.urlsplit(safe_url(original))
+            origin=U.urlunsplit((op.scheme,op.netloc,'','',''))
+            resource=U.urlsplit(address)
+            same_gateway=resource.scheme==gateway.scheme and resource.netloc==gateway.netloc
+            control=same_gateway and re.match(r'^/__(?:cpa\.|cpi\.|cp2\.)',resource.path)
+            encoded=same_gateway and '__cpo' in U.parse_qs(resource.query)
+            if not control and not encoded and resource.scheme in ('http','https'):
+                if same_gateway:resource=U.urlsplit(origin+resource.path+('?' + resource.query if resource.query else '')+('#'+resource.fragment if resource.fragment else ''))
+                resource_origin=U.urlunsplit((resource.scheme,resource.netloc,'','',''))
+                resource_token=base64.b64encode(resource_origin.encode('ascii')).decode('ascii').rstrip('=')
+                query=resource.query+('&' if resource.query else '')+U.urlencode({'__cpo':resource_token})
+                address=U.urlunsplit((gateway.scheme,gateway.netloc,resource.path,query,resource.fragment))
+        p=U.urlsplit(safe_url(address))
+        return scoped('/p/'+p.scheme+'/'+p.netloc+(p.path or '/')+('?' + p.query if p.query else '')+('#'+p.fragment if p.fragment else ''),sid)
+    except (ValueError,UnicodeError):return value
+
+
+class CroxyRewriter(HTMLParser):
+    """Keep inline programs and tag spelling; change only transport URL values.
+
+    This deliberately does not call the generic site's JavaScript rewriter,
+    Google redirect unwrapper, iframe relaxer, or base-tag remover.
+    """
+    ATTR=re.compile(r'''(?P<name>[^\s/=>]+)(?P<equals>\s*=\s*)(?P<value>"[^"]*"|'[^']*'|[^\s>]+)''')
+    def __init__(self,base,sid=''):
+        super().__init__(convert_charrefs=False)
+        self.base=base;self.gateway_base=base;self.sid=sid;self.out=[];self.mode=None;self.first_script=None
+    def map_url(self,value,*_):
+        if not value or value.startswith(('#','data:','blob:','javascript:','mailto:','tel:','/s/','/p/','/__up/')):return croxy_proxify(value,self.gateway_base,self.sid)
+        return croxy_proxify(U.urljoin(self.base,html.unescape(value)),self.gateway_base,self.sid)
+    def handle_starttag(self,tag,attrs):self.tag(tag,attrs)
+    def handle_startendtag(self,tag,attrs):self.tag(tag,attrs)
+    def tag(self,tag,attrs):
+        a=dict(attrs)
+        if tag=='meta' and (a.get('http-equiv') or '').lower() in ('content-security-policy','content-security-policy-report-only','x-frame-options'):return
+        raw=self.get_starttag_text()
+        def replace(m):
+            key=m['name'].lower();quoted=m['value'];value=html.unescape(quoted[1:-1] if quoted[:1] in ('"',"'") else quoted)
+            if key=='integrity' and tag=='link' and 'stylesheet' in (a.get('rel') or '').lower().split():return ''
+            if key in Rewriter.URL_ATTR:
+                mapped=self.map_url(value)
+            elif key in ('srcset','imagesrcset') and not value.startswith('data:'):
+                mapped=', '.join(' '.join([self.map_url(parts[0]),*parts[1:]]) for part in value.split(',') if (parts:=part.strip().split()))
+            elif key=='style':mapped=css_rewrite(value,self.base,self.sid,mapper=self.map_url)
+            elif tag=='meta' and key=='content' and (a.get('http-equiv') or '').lower()=='refresh':
+                mapped=re.sub(r'(?i)(url\s*=\s*)(.*)',lambda x:x[1]+self.map_url(x[2].strip('\'"')),value)
+            else:return m[0]
+            if mapped==value:return m[0]
+            return m['name']+m['equals']+'"'+html.escape(mapped,quote=True)+'"'
+        if tag=='script' and self.first_script is None:self.first_script=sum(map(len,self.out))
+        self.out.append(self.ATTR.sub(replace,raw))
+        if tag in ('script','style'):self.mode=tag
+        if tag=='base' and a.get('href'):self.base=U.urljoin(self.base,a['href'])
+    def handle_endtag(self,tag):
+        self.out.append('</'+tag+'>')
+        if self.mode==tag:self.mode=None
+    def handle_data(self,text):
+        self.out.append(css_rewrite(text,self.base,self.sid,mapper=self.map_url) if self.mode=='style' else text)
+    def handle_entityref(self,name):self.out.append('&'+name+';')
+    def handle_charref(self,name):self.out.append('&#'+name+';')
+    def handle_comment(self,text):self.out.append('<!--'+text+'-->')
+    def handle_decl(self,text):self.out.append('<!'+text+'>')
+    def handle_pi(self,text):self.out.append('<?'+text+'>')
+
+
 def html_has_markup(data):
     # A text/html response can be an exact-match API sentinel such as "OK".
     # Do not inject scripts into plaintext merely because of the MIME type.
@@ -478,32 +605,39 @@ def html_has_markup(data):
 
 
 def rewrite(data, ct, base, sid="", economy=True, browser_cookies=None, croxy_bridge=False):
-    if 'html' in ct.lower() and not html_has_markup(data):return data
+    kind=ct.lower()
+    if 'html' in kind and not html_has_markup(data):return data
+    if croxy_bridge and 'html' not in kind and 'css' not in kind:return data
     charset = re.search(r'charset\s*=\s*[\'"]?([^;\s\'"]+)', ct, re.I)
     try:
         text = data.decode(charset[1] if charset else 'utf-8', errors='replace')
     except LookupError:
         text = data.decode('utf-8', errors='replace')
-    if 'html' in ct:
-        p = Rewriter(base, sid)
+    if 'html' in kind:
+        p = (CroxyRewriter if croxy_bridge else Rewriter)(base, sid)
         p.feed(text)
         text = ''.join(p.out)
         config_data={'url':base,'session':sid,'economy':economy}
-        if croxy_bridge:config_data['croxyBridge']=True
+        if croxy_bridge:config_data.update(croxyBridge=True,croxyTransport='minimal-v1')
         if browser_cookies is not None:config_data.update(cookieBridge=True,browserCookies=browser_cookies)
         config = json.dumps(config_data, ensure_ascii=True).replace('<', '\\u003c')
         injection = '<script>window.__UP_CONFIG__=' + config + ';</script><script src="' + scoped('/__up/runtime.js', sid) + '"></script><script src="' + scoped('/__up/diagnostics.js', sid) + '"></script>'
         if browser_cookies is not None:
             bridge='<script src="'+scoped('/__up/chatgpt-cookies.js',sid)+'"></script>'
             injection=injection.replace('<script src="'+scoped('/__up/runtime.js',sid)+'">',bridge+'<script src="'+scoped('/__up/runtime.js',sid)+'">',1)
-        if re.search(r'<head\b[^>]*>', text, re.I):
-            text = re.sub(r'(<head\b[^>]*>)', lambda m: m[0] + injection, text, count=1, flags=re.I)
+        head=re.search(r'<head\b[^>]*>',text,re.I)
+        if croxy_bridge and p.first_script is not None and (not head or p.first_script<head.end()):
+            # Croxy can prepend bootstraps before the original <head>.
+            # Capture native browser transport BEFORE any of those scripts run.
+            pos=p.first_script;text=text[:pos]+injection+text[pos:]
+        elif head:
+            text = text[:head.end()]+injection+text[head.end():]
         else:
             m = re.match(r'\s*<!doctype[^>]*>', text, re.I)
             pos = m.end() if m else 0
             text = text[:pos] + injection + text[pos:]
-    elif 'css' in ct:
-        text = css_rewrite(text, base, sid)
+    elif 'css' in kind:
+        text = css_rewrite(text, base, sid, mapper=croxy_proxify if croxy_bridge else None)
     else:
         text = js_rewrite(text, base, sid)
     return text.encode('utf-8')
@@ -575,6 +709,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def session(self):
         self.original_path = self.path
+        self.path = decode_transport(self.path)
         match = re.match(r'^/s/([A-Za-z0-9_-]{20,80})(/.*|$)', self.path)
         explicit = match[1] if match else self.headers.get('X-Up-Session')
         if match:
@@ -585,7 +720,7 @@ class Handler(BaseHTTPRequestHandler):
         sid = explicit or (cookie['__up_session'].value if '__up_session' in cookie else None)
         # Also correlate root-relative resources if the browser supplies a scoped Referer.
         if not sid:
-            refmatch = re.search(r'/s/([A-Za-z0-9_-]{20,80})/', self.headers.get('Referer', ''))
+            refpath=U.urlsplit(self.headers.get('Referer',''));refmatch = re.search(r'/s/([A-Za-z0-9_-]{20,80})/', decode_transport(refpath.path+('?' + refpath.query if refpath.query else '')))
             if refmatch: sid = refmatch[1]
         with LOCK:
             if explicit and sid not in SESSIONS:
@@ -679,7 +814,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/__up/state':
             query=U.parse_qs(U.urlsplit(self.path).query)
             since = max(0, int(query.get('since', ['0'])[0]))
-            selected_site=site_origin(query.get('site',[''])[0])
+            selected_site=site_origin(b64decode_url(query['site64'][0]) if query.get('site64') else query.get('site',[''])[0])
             selected_stats=site_stats_for(self.rate_key,selected_site)
             with LOCK:
                 entries = [e for e in self.state['events'] if e['id'] > since][:300]
@@ -908,24 +1043,31 @@ class Handler(BaseHTTPRequestHandler):
                     event(self.sid, {'kind': 'upstream-denial', 'url': clean_url(target),
                                      'status': r.status, **denial})
             phase=time.monotonic()
-            transformed = ct.lower().startswith(TEXT) and not ('html' in ct.lower() and not html_has_markup(data))
+            croxy_script=croxy_bridge and ct.lower().startswith(TEXT) and 'html' not in ct.lower() and 'css' not in ct.lower()
+            transformed = ct.lower().startswith(TEXT) and not croxy_script and not ('html' in ct.lower() and not html_has_markup(data))
             if transformed and self.command != 'HEAD':
                 data = rewrite(data, ct, target, self.sid, self.state.get('economy', True), self.browser_cookies(target) if cookie_bridge.enabled(target) and 'html' in ct.lower() else None, croxy_bridge=croxy_bridge)
-                if croxy_bridge and p.path=='/__cpa.sw.js':
-                    data=("importScripts("+json.dumps(scoped('/__up/runtime.js',self.sid))+");\n").encode()+data
                 ct = ct.split(';')[0] + '; charset=utf-8'
+            if croxy_script and p.path=='/__cpa.sw.js' and self.command!='HEAD':
+                # Keep the proprietary worker program unchanged after our prefix.
+                data=("importScripts("+json.dumps(scoped('/__up/runtime.js',self.sid))+");\n").encode()+data
+                transformed=True
             timings['rewrite']=round((time.monotonic()-phase)*1000)
             extra = []
             for k, v in r.getheaders():
                 if k.lower() in DROP | {'content-type', 'referrer-policy', 'accept-ranges', 'content-md5', 'digest'}: continue
-                if k.lower() == 'location': v = proxify(v, target, self.sid)
+                if k.lower() == 'location': v = (croxy_proxify if croxy_bridge else proxify)(v, target, self.sid)
                 extra.append((k, v))
             extra.append(('Referrer-Policy', 'same-origin'))
+            if croxy_bridge and 'html' in ct.lower():
+                # Encoded internal paths must never be sent to a virtual gateway
+                # by an unhooked about:blank child Location assignment.
+                extra.append(('Content-Security-Policy', "frame-src 'self' blob: data:"))
             mirror_cookies=cookie_bridge.enabled(target) and self.headers.get('X-Up-Cookie-Bridge')=='1'
             if mirror_cookies:
                 extra.append(('X-SitePort-Browser-Cookies',cookie_bridge.encode(self.browser_cookies(target))))
             cc = r.getheader('Cache-Control', '').lower()
-            can_store = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie'))) != 'no-store' and bool(re.search(r'max-age\s*=\s*(?:[6-9]\d{2}|[1-9]\d{3,})', cc)) and not transformed and cacheable and r.status == 200 and not r.getheader('Set-Cookie') and not any(x in cc for x in ('no-store', 'private', 'no-cache')) and all(x.strip().lower() in ('', 'accept', 'accept-language', 'accept-encoding') for x in r.getheader('Vary', '').split(',')) and len(data) < 4 * 1024 * 1024
+            can_store = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie'))) != 'no-store' and bool(re.search(r'max-age\s*=\s*(?:[6-9]\d{2}|[1-9]\d{3,})', cc)) and not transformed and not croxy_script and cacheable and r.status == 200 and not r.getheader('Set-Cookie') and not any(x in cc for x in ('no-store', 'private', 'no-cache')) and all(x.strip().lower() in ('', 'accept', 'accept-language', 'accept-encoding') for x in r.getheader('Vary', '').split(',')) and len(data) < 4 * 1024 * 1024
             if can_store:
                 with LOCK:
                     old = CACHE.pop(cache_key, None)
@@ -938,7 +1080,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get('Sec-Fetch-Dest') in ('document', 'iframe'):
                 self.state['last'] = target
             browser_cache = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie')), any(k.lower() in ('authorization', 'cookie') for k in headers)) if r.status == 200 else 'no-store'
-            if mirror_cookies:browser_cache='no-store'
+            if mirror_cookies or croxy_script:browser_cache='no-store'
             phase=time.monotonic()
             sent = self.reply(r.status, data, ct, extra, cache=browser_cache)
             timings['encode_send']=round((time.monotonic()-phase)*1000)
