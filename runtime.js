@@ -138,6 +138,56 @@ function route(value,ws=false){
   return SPB64.pack(protocol+'//'+location.host+scope+'/p/'+scheme+'/'+u.host+(u.pathname||'/')+u.search+u.hash);
  }catch{return String(value);}
 }
+// Document identity is an application-facing value, not a transport address.
+// Apply this for every ordinary upstream, including Unity's wasm->JS bridge;
+// a per-game bundle rewrite cannot reach those native Document.URL reads.
+// Croxy owns its destination virtualization and must remain minimally relayed.
+if(!cfg.croxyBridge){
+ for(const key of ['URL','documentURI']){
+  const d=Object.getOwnPropertyDescriptor(Document.prototype,key);
+  if(d?.get&&d.configurable)Object.defineProperty(Document.prototype,key,{...d,get(){
+   const raw=d.get.call(this);return unroute(raw)||(this===document?page:raw);
+  }});
+ }
+}
+// Logical location/window for selected Poki client bundles. The actual
+// browser Location and all browser-facing URLs remain encoded and same-origin.
+const logicalLocation=new Proxy({}, {get(t,k){
+ const u=new URL(page);if(k==='assign')return v=>location.assign(route(v));if(k==='replace')return v=>location.replace(route(v));if(k==='reload')return ()=>location.reload();if(k===Symbol.toPrimitive||k==='toString'||k==='valueOf')return ()=>page;return u[k];
+},set(t,k,v){if(k==='href'){location.assign(route(v));return true;}const u=new URL(page);u[k]=v;location.assign(route(u.href));return true;}});
+Object.defineProperty(window,'__SITEPORT_PAGE_LOCATION__',{configurable:true,value:logicalLocation});
+const boundPageMethods=new WeakMap();
+function pageMethod(value,receiver){
+ // Error/reporting SDKs wrap native methods in ordinary functions with a
+ // .prototype. That does not make addEventListener a constructor: retain its
+ // real Window/Document receiver through those wrappers too.
+ if(typeof value!=='function'||(value.prototype&&/^[A-Z]/.test(value.name)))return value;
+ let m=boundPageMethods.get(receiver);if(!m){m=new WeakMap();boundPageMethods.set(receiver,m);}
+ // A native bound function also preserves postMessage's incumbent caller
+ // realm. A JavaScript apply trap here would change the apparent sender.
+ if(!m.has(value))m.set(value,value.bind(receiver));return m.get(value);
+}
+function pageAncestor(top=false){let w=window;try{while(w.parent!==w&&w.parent.__SITEPORT_PAGE_WINDOW__){w=w.parent;if(!top)break;}}catch{}return w.__SITEPORT_PAGE_WINDOW__||logicalWindow;}
+let logicalWindow;
+const logicalDocument=new Proxy({}, {get(t,k){
+ if(k==='location')return logicalLocation;if(k==='defaultView')return logicalWindow;
+ if(k==='URL'||k==='documentURI'||k==='baseURI')return page;
+ if(k==='domain')return new URL(page).hostname;
+ if(k==='referrer'){const raw=document.referrer,decoded=unroute(raw);if(decoded)return decoded;try{const p=window.parent;if(p!==window&&p.__SITEPORT_PAGE_LOCATION__)return p.__SITEPORT_PAGE_LOCATION__.href;}catch{}return raw;}
+ return pageMethod(Reflect.get(document,k,document),document);
+},set(t,k,v){if(k==='location'){location.assign(route(v));return true;}return Reflect.set(document,k,v,document);},has(t,k){return k in document;},ownKeys(){return Reflect.ownKeys(document);},getOwnPropertyDescriptor(t,k){const d=Reflect.getOwnPropertyDescriptor(document,k);return d?{configurable:true,enumerable:d.enumerable,writable:true,value:logicalDocument[k]}:undefined;},getPrototypeOf(){return Reflect.getPrototypeOf(document);}});
+// Dynamic Function('return this') is another common global lookup. Preserve
+// its code and call semantics, but return the same virtual global facade.
+const wrapPageFunction=fn=>new Proxy(fn,{apply(target,receiver,args){const result=Reflect.apply(target,receiver,args);return result===window?logicalWindow:result===document?logicalDocument:result;}});
+const pageFunction=new Proxy(Function,{apply(target,receiver,args){return wrapPageFunction(Reflect.apply(target,receiver,args));},construct(target,args){return wrapPageFunction(Reflect.construct(target,args));}});
+logicalWindow=new Proxy({}, {get(t,k){
+ if(['window','self','globalThis'].includes(k))return logicalWindow;
+ if(k==='location')return logicalLocation;if(k==='document')return logicalDocument;if(k==='Function')return pageFunction;
+ if(k==='parent')return pageAncestor();if(k==='top')return pageAncestor(true);
+ if(k==='origin')return new URL(page).origin;
+ return pageMethod(Reflect.get(window,k,window),window);
+},set(t,k,v){if(k==='location'){location.assign(route(v));return true;}return Reflect.set(window,k,v,window);},has(t,k){return k in window;},ownKeys(){return Reflect.ownKeys(window);},getOwnPropertyDescriptor(t,k){const d=Reflect.getOwnPropertyDescriptor(window,k);return d?{configurable:true,enumerable:d.enumerable,writable:true,value:logicalWindow[k]}:undefined;},getPrototypeOf(){return Reflect.getPrototypeOf(window);}});
+Object.defineProperty(window,'__SITEPORT_PAGE_WINDOW__',{configurable:true,value:logicalWindow});
 const nativeFetch=window.fetch.bind(window);
 // Keep SitePort's own log/control channel outside both sets of site hooks.
 // This is not a security boundary; it only avoids recursive proxying/logging.
@@ -158,7 +208,16 @@ XMLHttpRequest.prototype.open=function(m,u,...rest){this.__upURL=route(u);return
 XMLHttpRequest.prototype.setRequestHeader=function(k,v){return set.call(this,k.toLowerCase()==='authorization'?'X-Up-Authorization':k,v);};
 XMLHttpRequest.prototype.send=function(...args){if(this.__upURL&&!this.__upURL.includes('/__up/'))set.call(this,'X-Up-Origin',new URL(page).origin);return send.apply(this,args);};
 const notify=(kind,url,more={})=>window.dispatchEvent(new CustomEvent('minefun-diagnostic',{detail:{kind,url,...more}}));
-if(window.WebSocket){const Native=window.WebSocket;window.WebSocket=new Proxy(Native,{construct(Target,args){args[0]=route(args[0],true);const sock=Reflect.construct(Target,args),u=args[0];notify('ws-connect',u);sock.addEventListener('open',()=>notify('ws-open',u));sock.addEventListener('error',()=>notify('ws-error',u));sock.addEventListener('close',e=>notify('ws-close',u,{status:e.code,message:e.reason.slice(0,250)}));return sock;}});}
+if(window.WebSocket){const Native=window.WebSocket;window.WebSocket=new Proxy(Native,{construct(Target,args){
+ args[0]=route(args[0],true);
+ // Native WebSocket exposes neither custom request headers nor a Referer.
+ // Carry the original source origin as transport metadata, not as part of
+ // the upstream URL/query or Sec-WebSocket-Protocol. Croxy owns its own layer.
+ if(!cfg.croxyBridge){const u=new URL(args[0],location.href);if(u.host===location.host&&/\/[A-Za-z0-9_-]+\/cA\/[A-Za-z0-9_-]{20,80}\/dQ\//.test(u.pathname)){
+  u.searchParams.set('__sp_ws_source',SPB64.enc(new URL(page).origin));args[0]=u.href;
+ }}
+ const sock=Reflect.construct(Target,args),u=args[0];notify('ws-connect',u);sock.addEventListener('open',()=>notify('ws-open',u));sock.addEventListener('error',()=>notify('ws-error',u));sock.addEventListener('close',e=>notify('ws-close',u,{status:e.code,message:e.reason.slice(0,250)}));return sock;
+}});}
 if(window.EventSource){const Native=window.EventSource;window.EventSource=new Proxy(Native,{construct(T,args){args[0]=route(args[0]);return Reflect.construct(T,args);}});}
 for(const name of ['Worker','SharedWorker']){if(!window[name])continue;const Native=window[name];window[name]=new Proxy(Native,{construct(T,args){args[0]=route(args[0]);return Reflect.construct(T,args);}});}
 const beacon=navigator.sendBeacon?.bind(navigator);if(beacon)navigator.sendBeacon=(u,b)=>beacon(route(u),b);
@@ -173,7 +232,13 @@ if(cfg.croxyTransport==='minimal-v1'){
 }
 // Dynamic CSS and responsive image properties bypass setAttribute/src hooks.
 const cssTransport=value=>typeof value!=='string'?value:value.replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi,(all,q,u)=>'url('+q+route(u)+q+')');
-const srcsetTransport=value=>String(value).startsWith('data:')?value:String(value).split(',').map(x=>{const p=x.trim().split(/\s+/);if(p[0])p[0]=route(p[0]);return p.join(' ');}).join(', ');
+// FontFace loads source URLs without Element/CSSStyleDeclaration setters.
+if(window.FontFace){const NativeFontFace=window.FontFace;window.FontFace=new Proxy(NativeFontFace,{construct(target,args,newTarget){const [family,source,...rest]=args;return Reflect.construct(target,[family,typeof source==='string'?cssTransport(source):source,...rest],newTarget);}});}
+const srcsetTransport=value=>{
+ const raw=String(value);const out=[];let i=0;
+ while(i<raw.length){while(i<raw.length&&(/[\s,]/.test(raw[i])))i++;let start=i;while(i<raw.length&&!/\s/.test(raw[i]))i++;let u=raw.slice(start,i),d='';if(!u)break;if(u.endsWith(','))u=u.replace(/,+$/,'');else{while(i<raw.length&&/\s/.test(raw[i]))i++;start=i;while(i<raw.length&&raw[i]!==',')i++;d=raw.slice(start,i).trim();i++;}out.push(route(u)+(d?' '+d:''));}
+ return out.join(', ');
+};
 for(const C of [HTMLImageElement,HTMLSourceElement]){
  const d=Object.getOwnPropertyDescriptor(C.prototype,'srcset');if(d?.set&&d.configurable)Object.defineProperty(C.prototype,'srcset',{...d,set(v){return d.set.call(this,srcsetTransport(v));}});
 }
@@ -192,6 +257,18 @@ for(const name of ['HTMLElement','SVGElement','CSSStyleRule','CSSKeyframeRule','
  const C=window[name],d=C&&Object.getOwnPropertyDescriptor(C.prototype,'style');if(!d?.get||!d.configurable)continue;
  Object.defineProperty(C.prototype,'style',{...d,get(){const native=d.get.call(this);let facade=styleFacades.get(native);if(!facade){facade=new Proxy(native,{get(t,k){const v=Reflect.get(t,k,t);return typeof v==='function'?v.bind(t):v;},set(t,k,v){return Reflect.set(t,k,cssTransport(v),t);}});styleFacades.set(native,facade);}return facade;},...(d.set?{set(v){return d.set.call(this,cssTransport(v));}}:{})});
 }
+// CSS loaders append text nodes or set style.textContent, bypassing HTML
+// setters. Rewrite before insertion so the browser never resolves asset paths
+// against the opaque encoded document URL.
+const textContentDescriptor=Object.getOwnPropertyDescriptor(Node.prototype,'textContent');
+if(textContentDescriptor?.set&&textContentDescriptor.configurable)Object.defineProperty(Node.prototype,'textContent',{...textContentDescriptor,set(v){return textContentDescriptor.set.call(this,this.localName==='style'?cssTransport(v):v);}});
+for(const key of ['appendChild','insertBefore','replaceChild']){
+ const native=Node.prototype[key];Node.prototype[key]=function(node,...rest){
+  if(this.localName==='style'&&node?.nodeType===3)node.data=cssTransport(node.data);
+  if(node?.localName==='style')textContentDescriptor.set.call(node,cssTransport(textContentDescriptor.get.call(node)));
+  return native.call(this,node,...rest);
+ };
+}
 // Parse markup in an inert template before insertion, so images created by
 // SDK innerHTML/insertAdjacentHTML do not start an unproxied request first.
 const inner=Object.getOwnPropertyDescriptor(Element.prototype,'innerHTML');
@@ -205,10 +282,25 @@ function htmlTransport(value){
  return inner.get.call(template);
 }
 for(const [proto,key] of [[Element.prototype,'innerHTML'],[Element.prototype,'outerHTML'],[ShadowRoot.prototype,'innerHTML']]){
- const d=Object.getOwnPropertyDescriptor(proto,key);if(d?.set&&d.configurable)Object.defineProperty(proto,key,{...d,set(v){return d.set.call(this,this.namespaceURI&&this.namespaceURI!=='http://www.w3.org/1999/xhtml'?v:htmlTransport(v));}});
+ const d=Object.getOwnPropertyDescriptor(proto,key);if(d?.set&&d.configurable)Object.defineProperty(proto,key,{...d,set(v){return d.set.call(this,this.localName==='style'?cssTransport(v):this.namespaceURI&&this.namespaceURI!=='http://www.w3.org/1999/xhtml'?v:htmlTransport(v));}});
 }
 const adjacent=Element.prototype.insertAdjacentHTML;
 Element.prototype.insertAdjacentHTML=function(where,value){return adjacent.call(this,where,this.namespaceURI==='http://www.w3.org/1999/xhtml'?htmlTransport(value):value);};
+// Third-party SDKs sometimes obtain pristine fetch/document.write methods
+// from a same-origin about:blank iframe. Keep that channel on this transport.
+const inheritedWindows=new WeakSet();
+function inheritTransport(w){try{
+ if(!w||w===window||inheritedWindows.has(w)||!['about:blank','about:srcdoc'].includes(w.location.href)||w.__UP_CONFIG__)return;
+ inheritedWindows.add(w);const fetch=w.fetch.bind(w),Request=w.Request,Headers=w.Headers;
+ w.fetch=function(input,init){const raw=typeof input==='string'||input instanceof URL?String(input):input.url,mapped=route(raw),headers=new Headers(init?.headers||(input instanceof Request?input.headers:undefined));headers.set('X-Up-Origin',new URL(page).origin);const source=input instanceof Request?new Request(mapped,input):mapped;return fetch(source,{...init,headers});};
+ for(const key of ['write','writeln']){const native=w.document[key].bind(w.document);w.document[key]=(...parts)=>native(htmlTransport(parts.join('')));}
+}catch{}}
+for(const key of ['contentWindow','contentDocument']){
+ const d=Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype,key);if(d?.get&&d.configurable)Object.defineProperty(HTMLIFrameElement.prototype,key,{...d,get(){const value=d.get.call(this);inheritTransport(key==='contentWindow'?value:value?.defaultView);return value;}});
+}
+for(const key of ['write','writeln']){
+ const native=Document.prototype[key];Document.prototype[key]=function(...parts){return native.call(this,htmlTransport(parts.join('')));};
+}
 const frameAllow="fullscreen *; autoplay *; gamepad *; clipboard-write 'self'";
 function relaxFrame(frame){
  if(cfg.croxyTransport==='minimal-v1')return; // Croxy owns its nested-frame policy.
@@ -236,7 +328,7 @@ frameObserver.observe(document,{subtree:true,childList:true,attributes:true,attr
 document.querySelectorAll('iframe').forEach(relaxFrame);
 for(const [name,prop] of [['HTMLImageElement','src'],['HTMLScriptElement','src'],['HTMLLinkElement','href'],['HTMLIFrameElement','src'],['HTMLMediaElement','src'],['HTMLSourceElement','src'],['HTMLVideoElement','poster'],['HTMLAnchorElement','href'],['HTMLFormElement','action']]){
  const C=window[name],d=C&&Object.getOwnPropertyDescriptor(C.prototype,prop);if(!d?.set||!d.configurable)continue;
- Object.defineProperty(C.prototype,prop,{...d,...(cfg.croxyTransport==='minimal-v1'&&d.get?{get(){const v=d.get.call(this);return unroute(v)||v;}}:{}),set(v){return d.set.call(this,route(v));}});
+ Object.defineProperty(C.prototype,prop,{...d,...((cfg.croxyTransport==='minimal-v1'||(name==='HTMLScriptElement'&&(new URL(page).hostname.endsWith('.gdn.poki.com')||['yohoho.io','www.yohoho.io'].includes(new URL(page).hostname))))&&d.get?{get(){const v=d.get.call(this);return unroute(v)||v;}}:{}),set(v){return d.set.call(this,route(v));}});
 }
 document.addEventListener('click',e=>{const a=e.target?.closest?.('a[href]');if(!a)return;const h=a.getAttribute('href');if(h&&h[0]!=='#')attr.call(a,'href',route(h));if(a.target==='_top'||a.target==='_parent')a.target='_self';},true);
 // Basic Google search uses a normal full-page GET. Avoid dependence on the

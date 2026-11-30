@@ -225,6 +225,27 @@ def decode_transport(path):
     return '/s/'+m[2]+'/p/'+o.scheme+'/'+o.netloc+tail+('?' + query if query else '')+('#'+p.fragment if p.fragment else '')
 
 
+def websocket_source(path):
+    """Read source-origin metadata OUTSIDE the full destination Base64 token.
+
+    Native WebSocket cannot set X-Up-Origin, and browsers send no Referer in
+    its handshake. Never strip a similarly named query inside the target URL.
+    Preserve unrelated outer query bytes too (signed/repeated parameters).
+    """
+    p=U.urlsplit(path)
+    if not re.fullmatch(r'/[A-Za-z0-9_-]+/cA/[A-Za-z0-9_-]{20,80}/dQ/[A-Za-z0-9_-]+={0,2}/?',p.path):
+        return path,None
+    fields=p.query.split('&') if p.query else []
+    source_fields=[v for v in fields if U.unquote_plus(v.partition('=')[0])=='__sp_ws_source']
+    if not source_fields:return path,None
+    if len(source_fields)!=1:raise ValueError('Duplicate WebSocket source origin')
+    source=b64decode_url(U.unquote_plus(source_fields[0].partition('=')[2]))
+    safe_url(source)
+    if source!=site_origin(source):raise ValueError('Invalid WebSocket source origin')
+    query='&'.join(v for v in fields if v not in source_fields)
+    return U.urlunsplit((p.scheme,p.netloc,p.path,query,p.fragment)),source
+
+
 def scoped(path, sid=''):
     return encode_transport(('/s/' + sid if sid else '') + path)
 
@@ -313,9 +334,14 @@ def safe_url(value):
         raise ValueError('Local and internal addresses are blocked')
     if not re.fullmatch(r'[a-z0-9.:-]+', host):
         raise ValueError('Invalid hostname')
-    port = p.port or (443 if p.scheme == 'https' else 80)
-    if port not in (80, 443):
-        raise ValueError('This trial supports ports 80 and 443 only')
+    port = p.port if p.port is not None else (443 if p.scheme == 'https' else 80)
+    # Public HTTP(S)/WebSocket services also use application ports (e.g. 7343).
+    # Keep privileged services and browser-restricted high ports blocked; DNS
+    # validation + pinned public-IP dialing still apply to every connection.
+    blocked_high = {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061,
+                    6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080}
+    if port not in (80, 443) and (port < 1024 or port in blocked_high):
+        raise ValueError('Destination port is blocked: use 80, 443 or an unrestricted application port (1024-65535)')
     authority = ('[' + host + ']') if ':' in host else host
     if port != (443 if p.scheme == 'https' else 80):
         authority += ':' + str(port)
@@ -381,6 +407,25 @@ def unwrap_google_link(value):
     return value
 
 
+def poki_source_referrer(target):
+    """Recover Poki's existing source context when an ingress strips Referer.
+
+    Only the official wrapper/CDN and their own documented URL fields apply;
+    no arbitrary destination, private address, credentials or extra wire fields.
+    """
+    p=U.urlsplit(target);host=(p.hostname or '').lower()
+    field='poki_url' if host=='games.poki.com' else 'url_referrer' if host.endswith('.gdn.poki.com') else None
+    if not field:return None
+    values=U.parse_qs(p.query).get(field,[])
+    if len(values)!=1:return None
+    try:
+        value=safe_url(values[0]);source=U.urlsplit(value)
+        if source.scheme!='https' or source.hostname not in ('poki.com','www.poki.com') or source.port not in (None,443):return None
+        if not re.fullmatch(r'/[a-z]{2}(?:-[a-z]{2})?/g/[^/]+/?',source.path):return None
+        return U.urlunsplit((source.scheme,source.netloc,source.path,source.query,''))
+    except (ValueError,UnicodeError):return None
+
+
 def proxify(value, base, sid=""):
     if value and decode_transport(value)!=value:return value
     if value and value.startswith(('/p/', '/__up/')):
@@ -443,13 +488,126 @@ def css_rewrite(text, base, sid="", mapper=None):
     return re.sub(r'(@import\s+)([\'"])([^\'"]+)\2', lambda m: m[1] + m[2] + mapper(m[3], base, sid) + m[2], text, flags=re.I)
 
 
-def js_rewrite(text, base, sid=""):
+def srcset_rewrite(value, mapper):
+    out=[];i=0
+    while i<len(value):
+        while i<len(value) and (value[i].isspace() or value[i]==','):i+=1
+        start=i
+        while i<len(value) and not value[i].isspace():i+=1
+        address=value[start:i]
+        if not address:break
+        descriptor=''
+        if address.endswith(','):address=address.rstrip(',')
+        else:
+            while i<len(value) and value[i].isspace():i+=1
+            start=i
+            while i<len(value) and value[i]!=',':i+=1
+            descriptor=value[start:i].strip();i+=1
+        out.append(mapper(address)+(' '+descriptor if descriptor else ''))
+    return ', '.join(out)
+
+
+def classic_context_rewrite(text):
+    """Map explicit global member access without enclosing classic script scope.
+
+    Keep global var/functions visible across scripts. Skip strings, comments,
+    template literals and regexp bodies; never modify a game's domain lists.
+    This is a narrow lexer, not a full JavaScript parser or security boundary.
+    """
+    aliases={'window':'window.__SITEPORT_PAGE_WINDOW__',
+             'self':'(globalThis.__SITEPORT_PAGE_WINDOW__||self)',
+             'globalThis':'(globalThis.__SITEPORT_PAGE_WINDOW__||globalThis)',
+             'document':'window.__SITEPORT_PAGE_WINDOW__.document',
+             'location':'(globalThis.__SITEPORT_PAGE_LOCATION__||location)'}
+    # Be conservative with local/shadowed names in classic scripts. Unlike
+    # module aliases we cannot introduce a lexical scope without hiding shared
+    # game globals. Skip a name for this file if it is bound or assigned here.
+    for name in list(aliases):
+        patterns=[r'\b(?:var|let|const|class|function)\s+'+name+r'\b',
+                  r'(?<![\w$.])'+name+r'\s*=(?!=|>)',
+                  r'\bfunction(?:\s+[\w$]+)?\s*\([^)]*\b'+name+r'\b',
+                  r'(?<![\w$.])'+name+r'\s*=>',
+                  r'\([^()]*\b'+name+r'\b[^()]*\)\s*=>']
+        if any(re.search(pattern,text) for pattern in patterns):aliases.pop(name)
+    out=[];i=0;last='';n=len(text)
+    regex_after={'','(','[','{','=',':',',',';','!','?','&&','||','??','=>','return','throw','case','yield','delete','void','typeof','in','of'}
+    while i<n:
+        start=i;c=text[i]
+        if c.isspace():
+            i+=1;out.append(c);continue
+        if text.startswith('//',i):
+            end=text.find('\n',i);i=n if end<0 else end;out.append(text[start:i]);continue
+        if text.startswith('/*',i):
+            end=text.find('*/',i+2);i=n if end<0 else end+2;out.append(text[start:i]);continue
+        if c in "'\"`":
+            quote=c;i+=1
+            while i<n:
+                if ord(text[i])==92:i+=2;continue
+                if text[i]==quote:i+=1;break
+                i+=1
+            out.append(text[start:i]);last='literal';continue
+        if c=='/' and last in regex_after:
+            j=i+1;group=False
+            while j<n:
+                if ord(text[j])==92:j+=2;continue
+                if text[j] in '\r\n':break
+                if text[j]=='[':group=True
+                elif text[j]==']':group=False
+                elif text[j]=='/' and not group:
+                    j+=1
+                    while j<n and text[j].isalpha():j+=1
+                    i=j;break
+                j+=1
+            if i!=start:out.append(text[start:i]);last='literal';continue
+        if c.isalpha() or c in '_$':
+            i+=1
+            while i<n and (text[i].isalnum() or text[i] in '_$'):i+=1
+            token=text[start:i];j=i
+            while j<n and text[j].isspace():j+=1
+            member=j<n and (text[j] in '.[' or text.startswith('?.',j))
+            out.append(aliases[token] if token in aliases and last not in ('.','?.','#') and member else token)
+            last=token;continue
+        operator=next((v for v in ('?.','=>','&&','||','??','==','!=','++','--','+=','-=','*=','/=') if text.startswith(v,i)),c)
+        out.append(operator);i+=len(operator);last=operator
+    return ''.join(out)
+
+
+def game_context_host(host):
+    host=(host or '').lower()
+    return host.endswith('.gdn.poki.com') or host in ('yohoho.io','www.yohoho.io')
+
+
+def js_rewrite(text, base, sid="", module_mode=False):
     # Module/static path references only. Keep full endpoint URLs intact for SDK parsers.
     def literal(m):
         if '${' in m[2]: return m[0]
         return m[1] + proxify(m[2], base, sid) + m[1]
-    text = re.sub(r'([\'"`])(/(?:assets|libs|static|_next|build|dist)/[^\s\'"`\\]*)\1', literal, text)
+    # Emscripten pack metadata contains /assets/... virtual FS names, not URLs.
+    # On Poki game scripts, network API hooks handle actual resource URLs.
+    if not game_context_host(U.urlsplit(base).hostname):
+        text = re.sub(r'([\'"`])(/(?:assets|libs|static|_next|build|dist)/[^\s\'"`\\]*)\1', literal, text)
     text = re.sub(r'((?:\bfrom\s*|\bimport\s*\(?\s*))([\'"`])((?:/|\.\.?/)[^\'"`\n]+)\2', lambda m: m[0] if '${' in m[3] else m[1] + json.dumps(proxify(m[3].replace(' ', '%20'), base, sid)), text)
+    # Poki's client router must read the destination location, not the
+    # encoded transport path. Keep this site-specific and out of Croxy JS.
+    if U.urlsplit(base).hostname in ('poki.com','www.poki.com','a.poki-cdn.com'):
+        text=text.replace('document.defaultView','window.__SITEPORT_PAGE_WINDOW__')
+        for owner in ('window','self','globalThis','document'):
+            text=text.replace(owner+'.location','window.__SITEPORT_PAGE_LOCATION__')
+            text=text.replace(owner+'?.location','window.__SITEPORT_PAGE_LOCATION__')
+        text=re.sub(r'(?<![\w$.])location(?=\s*(?:\.|\?\.))','window.__SITEPORT_PAGE_LOCATION__',text)
+    host=(U.urlsplit(base).hostname or '').lower()
+    if game_context_host(host) and module_mode:
+        # ES modules have their own lexical scope: alias the browser globals
+        # there, retaining computed property reads and aliases without touching
+        # the game's checks, string tables or function bodies.
+        text=text.replace('import.meta.url',json.dumps(base))
+        text='const window=globalThis.__SITEPORT_PAGE_WINDOW__||globalThis.window,document=window?window.document:globalThis.document,self=window||globalThis,location=self.location,Function=self.Function;\n'+text
+    elif game_context_host(host):
+        text=classic_context_rewrite(text)
+    elif host=='game-cdn.poki.com' and '/scripts/' in U.urlsplit(base).path and 'poki-sdk' in U.urlsplit(base).path:
+        # These SDK bundles are classic self-contained IIFEs; keep exported
+        # globals on the real Window through the facade's set trap.
+        text=';(function(window,document,self,location,Function){\n'+text+'\n}).call(window,...((w)=>[w,w.document,w,w.location,w.Function])((window.__UP_CONFIG__&&new URL(window.__UP_CONFIG__.url).hostname.endsWith(".gdn.poki.com"))?window.__SITEPORT_PAGE_WINDOW__:window));'
     # Preserve the previously tested MineFun compatibility adjustment.
     if U.urlsplit(base).hostname == 'minefun.io':
         text = text.replace('s_t=Kz===`minefun.io`||Kz.endsWith(`.minefun.io`)', 's_t=!0')
@@ -466,6 +624,7 @@ class Rewriter(HTMLParser):
         self.out = []
         self.mode = None
         self.json_script = False
+        self.module_script = False
 
     def tag(self, tag, attrs, end=False):
         a = dict(attrs)
@@ -487,13 +646,7 @@ class Rewriter(HTMLParser):
                 elif k in self.URL_ATTR:
                     v = proxify(v, self.base, self.sid)
                 elif k in ('srcset', 'imagesrcset') and not v.startswith('data:'):
-                    parts = []
-                    for candidate in v.split(','):
-                        fields = candidate.strip().split()
-                        if fields:
-                            fields[0] = proxify(fields[0], self.base, self.sid)
-                            parts.append(' '.join(fields))
-                    v = ', '.join(parts)
+                    v = srcset_rewrite(v,lambda u:proxify(u,self.base,self.sid))
                 elif k == 'style':
                     v = css_rewrite(v, self.base, self.sid)
                 elif tag == 'meta' and k == 'content' and (a.get('http-equiv') or '').lower() == 'refresh':
@@ -504,6 +657,7 @@ class Rewriter(HTMLParser):
         self.out.append('<' + tag + (' ' + ' '.join(cleaned) if cleaned else '') + (' />' if end else '>'))
         if tag in ('script', 'style'):
             self.mode = tag
+            self.module_script = tag == 'script' and a.get('type','').strip().lower()=='module'
             self.json_script = tag == 'script' and any(t in (a.get('type') or '') for t in ('json', 'importmap'))
 
     def handle_starttag(self, tag, attrs): self.tag(tag, attrs)
@@ -513,7 +667,7 @@ class Rewriter(HTMLParser):
         if self.mode == tag: self.mode = None
     def handle_data(self, text):
         if self.mode == 'style': text = css_rewrite(text, self.base, self.sid)
-        elif self.mode == 'script' and not self.json_script: text = js_rewrite(text, self.base, self.sid)
+        elif self.mode == 'script' and not self.json_script: text = js_rewrite(text, self.base, self.sid, module_mode=self.module_script)
         self.out.append(text)
     def handle_entityref(self, name): self.out.append('&' + name + ';')
     def handle_charref(self, name): self.out.append('&#' + name + ';')
@@ -575,7 +729,7 @@ class CroxyRewriter(HTMLParser):
             if key in Rewriter.URL_ATTR:
                 mapped=self.map_url(value)
             elif key in ('srcset','imagesrcset') and not value.startswith('data:'):
-                mapped=', '.join(' '.join([self.map_url(parts[0]),*parts[1:]]) for part in value.split(',') if (parts:=part.strip().split()))
+                mapped=srcset_rewrite(value,self.map_url)
             elif key=='style':mapped=css_rewrite(value,self.base,self.sid,mapper=self.map_url)
             elif tag=='meta' and key=='content' and (a.get('http-equiv') or '').lower()=='refresh':
                 mapped=re.sub(r'(?i)(url\s*=\s*)(.*)',lambda x:x[1]+self.map_url(x[2].strip('\'"')),value)
@@ -604,7 +758,7 @@ def html_has_markup(data):
     return bool(re.search(rb'<(?:!doctype\b|/?[A-Za-z][A-Za-z0-9:_-]*(?:\s|/?>))',data[:65536],re.I))
 
 
-def rewrite(data, ct, base, sid="", economy=True, browser_cookies=None, croxy_bridge=False):
+def rewrite(data, ct, base, sid="", economy=True, browser_cookies=None, croxy_bridge=False, module_mode=False):
     kind=ct.lower()
     if 'html' in kind and not html_has_markup(data):return data
     if croxy_bridge and 'html' not in kind and 'css' not in kind:return data
@@ -639,7 +793,7 @@ def rewrite(data, ct, base, sid="", economy=True, browser_cookies=None, croxy_br
     elif 'css' in kind:
         text = css_rewrite(text, base, sid, mapper=croxy_proxify if croxy_bridge else None)
     else:
-        text = js_rewrite(text, base, sid)
+        text = js_rewrite(text, base, sid, module_mode=module_mode)
     return text.encode('utf-8')
 
 
@@ -709,6 +863,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def session(self):
         self.original_path = self.path
+        self.websocket_source_origin=None
+        if self.headers.get('Upgrade','').lower()=='websocket':
+            self.path,self.websocket_source_origin=websocket_source(self.path)
         self.path = decode_transport(self.path)
         match = re.match(r'^/s/([A-Za-z0-9_-]{20,80})(/.*|$)', self.path)
         explicit = match[1] if match else self.headers.get('X-Up-Session')
@@ -890,7 +1047,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('X-Up-Authorization'):
             headers['Authorization'] = self.headers['X-Up-Authorization']
         if self.headers.get('Origin'):
-            ref = self.headers.get('X-Up-Origin')
+            ref = getattr(self,'websocket_source_origin',None) or self.headers.get('X-Up-Origin')
             try:
                 ref = safe_url(ref) if ref else None
             except ValueError:
@@ -912,6 +1069,9 @@ class Handler(BaseHTTPRequestHandler):
             original = unproxy(ref.path)
             if original: headers['Referer'] = original
         except ValueError: pass
+        if 'Referer' not in headers:
+            source=poki_source_referrer(target)
+            if source:headers['Referer']=source
         req = urllib.request.Request(target)
         with self.state['lock']:
             if self.headers.get('X-Up-Cookie-Bridge')=='1':
@@ -1046,7 +1206,7 @@ class Handler(BaseHTTPRequestHandler):
             croxy_script=croxy_bridge and ct.lower().startswith(TEXT) and 'html' not in ct.lower() and 'css' not in ct.lower()
             transformed = ct.lower().startswith(TEXT) and not croxy_script and not ('html' in ct.lower() and not html_has_markup(data))
             if transformed and self.command != 'HEAD':
-                data = rewrite(data, ct, target, self.sid, self.state.get('economy', True), self.browser_cookies(target) if cookie_bridge.enabled(target) and 'html' in ct.lower() else None, croxy_bridge=croxy_bridge)
+                data = rewrite(data, ct, target, self.sid, self.state.get('economy', True), self.browser_cookies(target) if cookie_bridge.enabled(target) and 'html' in ct.lower() else None, croxy_bridge=croxy_bridge,module_mode=self.headers.get('Sec-Fetch-Mode')=='cors')
                 ct = ct.split(';')[0] + '; charset=utf-8'
             if croxy_script and p.path=='/__cpa.sw.js' and self.command!='HEAD':
                 # Keep the proprietary worker program unchanged after our prefix.
@@ -1056,6 +1216,10 @@ class Handler(BaseHTTPRequestHandler):
             extra = []
             for k, v in r.getheaders():
                 if k.lower() in DROP | {'content-type', 'referrer-policy', 'accept-ranges', 'content-md5', 'digest'}: continue
+                if k.lower() == 'link':
+                    v=re.sub(r'<([^>]+)>',lambda m:'<'+(croxy_proxify if croxy_bridge else proxify)(m[1],target,self.sid)+'>',v)
+                if k.lower() == 'refresh':
+                    v=re.sub(r'(?i)(url\s*=\s*)(.*)',lambda m:m[1]+(croxy_proxify if croxy_bridge else proxify)(m[2].strip('\'"'),target,self.sid),v)
                 if k.lower() == 'location': v = (croxy_proxify if croxy_bridge else proxify)(v, target, self.sid)
                 extra.append((k, v))
             extra.append(('Referrer-Policy', 'same-origin'))
@@ -1126,7 +1290,7 @@ class Handler(BaseHTTPRequestHandler):
                 response += chunk
                 if len(response) > 65536: raise ValueError('Oversized upgrade response')
             first = response.split(b'\r\n', 1)[0].decode(errors='replace')
-            event(self.sid, {'kind': 'ws-handshake', 'url': clean_url(target), 'status': first, 'ms': round((time.monotonic()-ws_start)*1000)})
+            event(self.sid, {'kind': 'ws-handshake', 'url': clean_url(target), 'status': first, 'ms': round((time.monotonic()-ws_start)*1000), 'message': 'source-origin=' + headers.get('Origin', '(none)')})
             tail = response.partition(b'\r\n\r\n')[2]
             LIMITER.reserve(self.rate_key,len(tail))
             self.wfile.write(response)

@@ -78,14 +78,6 @@ async function open(value){let u;try{value=value.trim();if(!/^https?:\/\//i.test
  if(innerWidth>760)$('logs').hidden=false;
  $('page').src=navigationURL(u.href);$('page').removeAttribute('srcdoc');delete $('page').dataset.reloadRestore;
 }
-$('googleSearch').onclick=()=>{$('googleDialog').showModal();$('googleQuery').focus();};
-$('googleClose').onclick=()=>$('googleDialog').close();
-$('googleForm').onsubmit=e=>{
- e.preventDefault();const query=$('googleQuery').value.trim();if(!query)return;
- const u=new URL('https://www.google.com/search');u.searchParams.set('q',query);u.searchParams.set('hl','ja');
- if($('googleWebOnly').checked)u.searchParams.set('udm','14');
- $('googleDialog').close();open(u.href);
-};
 $('standalone').onclick=()=>{
  if(!current)return;
  try{const u=new URL(current);window.open(SPB64.pack(scope+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash),'_blank','noopener,noreferrer');}
