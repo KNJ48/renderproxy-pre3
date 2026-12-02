@@ -22,7 +22,8 @@ import re
 import secrets
 import select
 from rate_limits import Limiter, RateLimited, client_ip
-from upstream_pool import Pool
+from upstream_pool import Pool, ByteCache
+from concurrent.futures import Future
 import cookie_bridge
 import access_diagnostics
 import http_trace
@@ -51,6 +52,8 @@ UPSTREAM_POOL = Pool()
 TLS_CONTEXT = ssl.create_default_context()
 DNS_CACHE = OrderedDict()
 DNS_LOCK = threading.Lock()
+DNS_PENDING = {}
+ENCODING_CACHE = ByteCache()
 TRUST_PROXY = os.environ.get("TRUST_PROXY_HEADERS", os.environ.get("RENDER", "false")).lower() in ("1", "true", "yes")
 
 
@@ -357,18 +360,28 @@ def public_ips(host, port):
 
 
 def validated_ips(host, port):
-    # Cached addresses were validated and are still pinned on connect: never re-resolve
-    # inside socket.create_connection(hostname). A DNS change cannot redirect a lease.
+    # Pin only validated public addresses. Share concurrent lookups for the same
+    # key, but never serialize unrelated hosts or cache failures/private answers.
     key=(host,port);now=time.monotonic()
     with DNS_LOCK:
         item=DNS_CACHE.get(key)
         if item and now-item[0]<30:
             DNS_CACHE.move_to_end(key);return list(item[1])
-    ips=public_ips(host,port)
-    with DNS_LOCK:
-        DNS_CACHE[key]=(now,tuple(ips))
-        while len(DNS_CACHE)>256:DNS_CACHE.popitem(last=False)
-    return ips
+        future=DNS_PENDING.get(key);owner=future is None
+        if owner:future=DNS_PENDING[key]=Future()
+    if not owner:return list(future.result())
+    try:
+        ips=tuple(public_ips(host,port))
+        with DNS_LOCK:
+            DNS_CACHE[key]=(time.monotonic(),ips)
+            while len(DNS_CACHE)>256:DNS_CACHE.popitem(last=False)
+        future.set_result(ips)
+        return list(ips)
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with DNS_LOCK:DNS_PENDING.pop(key,None)
 
 
 def dial(ips, port, timeout=25):
@@ -813,13 +826,19 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, status, data=b'', ct='text/plain; charset=utf-8', headers=(), cache='no-store'):
         extra = list(headers)
         etag = None
+        digest = None
         if status == 200 and cache != 'no-store':
-            etag = 'W/"sp2-' + hashlib.sha256(data).hexdigest()[:24] + '"'
+            digest = hashlib.sha256(data).hexdigest()
+            etag = 'W/"sp2-' + digest[:24] + '"'
             if etag in [part.strip() for part in self.headers.get('If-None-Match', '').split(',')]:
                 status, data = 304, b''
         compressible = ct.lower().startswith(('text/', 'application/javascript', 'application/json', 'application/xml', 'image/svg+xml', 'application/wasm'))
         if status not in (204, 304) and len(data) >= 1024 and compressible and accepts_gzip(self.headers.get('Accept-Encoding')) and not self.headers.get('Range') and status != 206:
-            zipped = gzip.compress(data, compresslevel=5, mtime=0)
+            # Reuse only deterministic encodings of already cache-eligible bytes.
+            # Content digest isolates session-rewritten JS; never cache no-store
+            # (auth/API/HTML) bodies or responses that set cookies.
+            factory = lambda: gzip.compress(data, compresslevel=5, mtime=0)
+            zipped = ENCODING_CACHE.get((digest,5),factory) if digest is not None and not any(k.lower()=='set-cookie' for k,_ in extra) else factory()
             if len(zipped) < len(data):
                 data = zipped
                 extra.append(('Content-Encoding', 'gzip'))
@@ -1044,6 +1063,16 @@ class Handler(BaseHTTPRequestHandler):
             headers[k.title()] = v
         headers['Accept-Encoding'] = 'identity' if self.headers.get('Range') else 'gzip, deflate'
         headers.setdefault('User-Agent', 'Mozilla/5.0')
+        # Destination describes WHAT is being loaded and survives URL transport.
+        # It is not Sec-Fetch-Site: that field describes the proxy's collapsed
+        # browser origin and must not be blindly forwarded as "same-origin".
+        # Embed hosts can rely on Dest when an ingress removes Referer.
+        dest=self.headers.get('Sec-Fetch-Dest','').lower()
+        if dest in {'audio','audioworklet','document','embed','empty','fencedframe',
+                    'font','frame','iframe','image','json','manifest','object',
+                    'paintworklet','report','script','serviceworker','sharedworker',
+                    'style','track','video','webidentity','worker','xslt'}:
+            headers['Sec-Fetch-Dest']=dest
         if self.headers.get('X-Up-Authorization'):
             headers['Authorization'] = self.headers['X-Up-Authorization']
         if self.headers.get('Origin'):
