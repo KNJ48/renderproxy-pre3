@@ -21,12 +21,13 @@ from pathlib import Path
 import re
 import secrets
 import select
-from rate_limits import Limiter, RateLimited, client_ip
+from rate_limits import Limiter, RateLimited, client_ip, limits_enabled
 from upstream_pool import Pool, ByteCache
 from concurrent.futures import Future
 import cookie_bridge
 import access_diagnostics
 import http_trace
+import site_compat
 import socket
 import ssl
 import threading
@@ -47,7 +48,7 @@ CACHE_LIMIT = 48 * 1024 * 1024
 LOG = ROOT / 'loading-log.jsonl'
 SERVER_ID = secrets.token_urlsafe(12)
 EVENT_SEQ = 0
-LIMITER = Limiter()
+LIMITER = Limiter(enabled=limits_enabled(os.environ))
 UPSTREAM_POOL = Pool()
 TLS_CONTEXT = ssl.create_default_context()
 DNS_CACHE = OrderedDict()
@@ -197,8 +198,44 @@ def encode_transport(path):
     origin=m[2]+'://'+m[3]
     target=origin+(m[4] or '/')+('?' + p.query if p.query else '')
     token=base64.urlsafe_b64encode(target.encode('utf-8')).decode('ascii')
-    return '/'+b64encode_url(origin)+'/cA/'+m[1]+'/dQ/'+token+('/' if (m[4] or '/').endswith('/') else '')+('#'+p.fragment if p.fragment else '')
+    directory=U.urljoin(target,'./')
+    prefix='/'+b64encode_url(origin)+'/cA/'+m[1]+'/'
+    if module_directory_contains(target,directory):
+        return prefix+'mD/'+b64encode_url(directory)+'/dQ/'+token+('#'+p.fragment if p.fragment else '')
+    return prefix+'dQ/'+token+('/' if (m[4] or '/').endswith('/') else '')+('#'+p.fragment if p.fragment else '')
 
+
+
+def module_directory_contains(target, directory):
+    """Keep a directory CSP namespace from selecting a different upstream path."""
+    t,d=U.urlsplit(target),U.urlsplit(directory)
+    if (t.scheme,t.netloc)!=(d.scheme,d.netloc) or d.query or d.fragment or not d.path.endswith('/') or t.username or t.password:return False
+    import posixpath
+    paths=[]
+    for raw in (t.path,d.path):
+        value=raw
+        for _ in range(5):
+            decoded=U.unquote(value)
+            if decoded==value:break
+            value=decoded
+        else:return False
+        if chr(92) in value or not value.startswith('/') or posixpath.normpath(value)!=value.rstrip('/') and value!='/':return False
+        paths.append(value)
+    return paths[0].startswith(paths[1])
+
+
+def module_transport(value, directory=False):
+    """Directory metadata + unchanged single full-URL token for module loads.
+    A directory-only address is an informational URL, never a browser load.
+    """
+    raw=decode_transport(value);p=U.urlsplit(raw)
+    m=re.match(r'^/s/([A-Za-z0-9_-]{20,80})/p/(https?)/([^/]+)(/.*)?$',p.path)
+    if not m:return value
+    origin=m[2]+'://'+m[3];target=origin+(m[4] or '/')+('?' + p.query if p.query else '')
+    parent=U.urljoin(target,'./')
+    if not module_directory_contains(target,parent):return value
+    prefix='/'+b64encode_url(origin)+'/cA/'+m[1]+'/mD/'+b64encode_url(parent)+'/'
+    return prefix+('' if directory else 'dQ/'+base64.urlsafe_b64encode(target.encode()).decode())+('#'+p.fragment if p.fragment else '')
 
 
 def decode_transport(path):
@@ -209,6 +246,15 @@ def decode_transport(path):
     if not m:return path
     origin=b64decode_url(m[1]);o=U.urlsplit(origin)
     if o.scheme not in ('http','https') or not o.netloc or o.path not in ('','/') or o.query or o.fragment or o.username or o.password:raise ValueError('Invalid Base64 origin')
+    if (m[3] or '').startswith('/mD/'):
+        parts=m[3][4:].split('/')
+        directory=b64decode_url(parts.pop(0))
+        if len(parts)==1 and parts[0]=='':target=directory
+        elif len(parts)==2 and parts[0]=='dQ':target=b64decode_url(parts[1])
+        else:raise ValueError('Invalid module directory transport')
+        if U.urlsplit(directory).scheme!=o.scheme or U.urlsplit(directory).netloc!=o.netloc or not module_directory_contains(target,directory):raise ValueError('Module outside directory namespace')
+        t=U.urlsplit(target);query=t.query+('&' if t.query and p.query else '')+p.query
+        return '/s/'+m[2]+'/p/'+t.scheme+'/'+t.netloc+t.path+('?' + query if query else '')+('#'+p.fragment if p.fragment else '')
     if (m[3] or '').startswith('/dQ/'):
         parts=m[3][4:].split('/')
         target=b64decode_url(parts.pop(0));t=U.urlsplit(target)
@@ -236,7 +282,7 @@ def websocket_source(path):
     Preserve unrelated outer query bytes too (signed/repeated parameters).
     """
     p=U.urlsplit(path)
-    if not re.fullmatch(r'/[A-Za-z0-9_-]+/cA/[A-Za-z0-9_-]{20,80}/dQ/[A-Za-z0-9_-]+={0,2}/?',p.path):
+    if not re.fullmatch(r'/[A-Za-z0-9_-]+/cA/[A-Za-z0-9_-]{20,80}/(?:mD/[A-Za-z0-9_-]+/)?dQ/[A-Za-z0-9_-]+={0,2}/?',p.path):
         return path,None
     fields=p.query.split('&') if p.query else []
     source_fields=[v for v in fields if U.unquote_plus(v.partition('=')[0])=='__sp_ws_source']
@@ -272,7 +318,7 @@ DROP = HOP | {'content-length', 'content-encoding', 'content-security-policy',
               'cross-origin-resource-policy', 'clear-site-data', 'service-worker-allowed',
               'access-control-allow-origin', 'access-control-allow-credentials', 'report-to', 'nel',
               'permissions-policy', 'feature-policy'}
-TEXT = ('text/html', 'application/xhtml+xml', 'text/css', 'application/javascript',
+TEXT = ('text/html', 'application/xhtml+xml', 'text/css', 'application/javascript', 'application/x-javascript',
         'text/javascript', 'application/ecmascript', 'text/ecmascript')
 ASSET_RE = re.compile(r'\.(?:png|jpe?g|gif|webp|avif|ico|svg|glb|wasm|ktx2|woff2?|ttf|mp3|ogg)$', re.I)
 
@@ -466,6 +512,7 @@ def unproxy(path):
 
 
 def clean_url(url):
+    url=re.sub(r'/mD/[A-Za-z0-9_=-]+','/mD/[encoded-directory]',url)
     url=re.sub(r'/dQ/[A-Za-z0-9_=-]+', '/dQ/[encoded-url]',re.sub(r'/[A-Za-z0-9_-]+/bg/', '/[encoded-url]/bg/',url))
     try:
         p = U.urlsplit(url)
@@ -492,14 +539,78 @@ def event(sid, record):
             f.write(json.dumps(record, ensure_ascii=False) + '\n')
 
 
-def css_rewrite(text, base, sid="", mapper=None):
-    mapper = mapper or proxify
-    def sub(m):
-        q = m.group(1) or ''
-        return 'url(' + q + mapper(m.group(2).strip(), base, sid) + q + ')'
-    text = re.sub(r'url\(\s*([\'"]?)([^)\'"\s]+)\1\s*\)', sub, text, flags=re.I)
-    return re.sub(r'(@import\s+)([\'"])([^\'"]+)\2', lambda m: m[1] + m[2] + mapper(m[3], base, sid) + m[2], text, flags=re.I)
+def css_unescape(value):
+    def replace(m):
+        if m[1]:
+            point=int(m[1],16)
+            return chr(point) if 0<point<=0x10ffff and not 0xd800<=point<=0xdfff else '\ufffd'
+        return '' if m[2] is not None else m[3]
+    return re.sub(r'\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|\\(\r\n|[\n\r\f])|\\([^\n\r\f])',replace,value)
 
+
+def css_rewrite(text, base, sid="", mapper=None):
+    """Replace URL token spans, never CSS strings/comments or whole stylesheets.
+
+    A small lexical scanner preserves all unrelated bytes. Unsupported/malformed
+    constructs remain unchanged rather than being guessed by a global regex.
+    """
+    mapper=mapper or proxify
+    if not re.search(r'url\(|@import\b',text,re.I):return text
+    n=len(text);edits=[];i=0
+    def comment(j):
+        end=text.find('*/',j+2)
+        return n if end<0 else end+2
+    def whitespace(j):
+        while j<n:
+            if text[j].isspace():j+=1
+            elif text.startswith('/*',j):j=comment(j)
+            else:break
+        return j
+    def quoted(j):
+        q=text[j];j+=1
+        while j<n:
+            if text[j]=='\\':j+=2
+            elif text[j]==q:return j+1
+            elif text[j] in '\n\r\f':return None
+            else:j+=1
+        return None
+    def change(a,b,value):
+        decoded=css_unescape(value)
+        if not decoded or decoded.startswith('#') or re.match(r'(?i)^(?:data|blob):',decoded):return
+        mapped=mapper(decoded.replace(' ', '%20'),base,sid)
+        if mapped!=decoded:
+            replacement=json.dumps(mapped,ensure_ascii=False) if text[a:a+1] in ('\"',"'") or re.search(r'''[\s'"()\\]''',mapped) else mapped
+            edits.append((a,b,replacement))
+    while i<n:
+        if text.startswith('/*',i):i=comment(i);continue
+        if text[i] in '\'"':
+            end=quoted(i)
+            i=end if end is not None else n;continue
+        if text[i:i+7].lower()=='@import' and (i+7==n or not re.match(r'[\w-]',text[i+7])):
+            a=whitespace(i+7)
+            if a<n and text[a] in '\'"':
+                end=quoted(a)
+                if end is not None:change(a,end,text[a+1:end-1]);i=end;continue
+        if text[i:i+4].lower()=='url(' and (i==0 or not (text[i-1].isalnum() or text[i-1] in '_-\\')):
+            a=whitespace(i+4)
+            if a<n and text[a] in '\'"':
+                end=quoted(a)
+                close=whitespace(end) if end is not None else n
+                if close<n and text[close]==')':change(a,end,text[a+1:end-1]);i=close+1;continue
+            else:
+                end=a
+                while end<n and text[end]!=')':
+                    if text[end]=='\\':end+=2
+                    else:end+=1
+                if end<n:
+                    b=end
+                    while b>a and text[b-1].isspace():b-=1
+                    raw=text[a:b]
+                    if not re.search(r'(?<!\\)[\s\'"(]',raw):change(a,b,raw)
+                    i=end+1;continue
+        i+=1
+    for a,b,value in reversed(edits):text=text[:a]+value+text[b:]
+    return text
 
 def srcset_rewrite(value, mapper):
     out=[];i=0
@@ -585,21 +696,189 @@ def classic_context_rewrite(text):
     return ''.join(out)
 
 
+def url_identity_rewrite(text):
+    """Adapt explicit global URL reads only, retaining classic shared scope.
+
+    Not a full JS parser. Skip strings/comments/regex/templates and names with
+    possible local bindings. Unknown/computed Window lookups stay untouched.
+    Never replace arbitrary window members or an application's object.location.
+    """
+    identifiers=('window','self','globalThis','document','location')
+    shadowed=set()
+    for name in identifiers:
+        patterns=[r'\b(?:var|let|const|class|function)\s+'+name+r'\b',
+                  r'\bfunction(?:\s+[\w$]+)?\s*\([^)]*\b'+name+r'\b',
+                  r'(?<![\w$.])'+name+r'\s*=>',
+                  r'\([^()]*\b'+name+r'\b[^()]*\)\s*=>',
+                  r'\bcatch\s*\(\s*'+name+r'\b',
+                  r'\b(?:var|let|const)\s*[\{\[][^;=]*\b'+name+r'\b',
+                  r'\b(?:var|let|const)\s+[^;\n]*,\s*'+name+r'\b\s*(?:[=,;]|$)']
+        if any(re.search(pattern,text) for pattern in patterns):shadowed.add(name)
+    if 'globalThis' in shadowed:return text
+    tokens=[];i=0;last='';n=len(text)
+    regex_after={'','(','[','{','=',':',',',';','!','?','&&','||','??','=>','return','throw','case','yield','delete','void','typeof','in','of'}
+    while i<n:
+        start=i;c=text[i]
+        if c.isspace():i+=1;continue
+        if text.startswith('//',i):
+            end=text.find('\n',i);i=n if end<0 else end;continue
+        if text.startswith('/*',i):
+            end=text.find('*/',i+2);i=n if end<0 else end+2;continue
+        if c in "'\"`":
+            quote=c;i+=1
+            while i<n:
+                if text[i]=='\\':i+=2;continue
+                if text[i]==quote:i+=1;break
+                i+=1
+            tokens.append(('literal',start,i));last='literal';continue
+        if c=='/' and (last in regex_after or last in (')','}')):
+            j=i+1;group=False
+            while j<n:
+                if text[j]=='\\':j+=2;continue
+                if text[j] in '\r\n':break
+                if text[j]=='[':group=True
+                elif text[j]==']':group=False
+                elif text[j]=='/' and not group:
+                    j+=1
+                    while j<n and text[j].isalpha():j+=1
+                    i=j;break
+                j+=1
+            if i!=start:tokens.append(('literal',start,i));last='literal';continue
+        if c.isalpha() or c in '_$':
+            i+=1
+            while i<n and (text[i].isalnum() or text[i] in '_$'):i+=1
+            token=text[start:i]
+        else:
+            token=next((v for v in ('?.','=>','&&','||','??','==','!=','++','--','+=','-=','*=','/=') if text.startswith(v,i)),c);i+=len(token)
+        tokens.append((token,start,i));last=token
+    edits=[];k=0
+    while k<len(tokens):
+        token,start,end=tokens[k];prev=tokens[k-1][0] if k else '';after=tokens[k+1][0] if k+1<len(tokens) else ''
+        if token in ('window','self','globalThis','document') and token not in shadowed and prev not in ('.','?.','#'):
+            if k+2<len(tokens) and after in ('.','?.'):
+                prop,_,stop=tokens[k+2]
+                value=("(globalThis.__SITEPORT_PAGE_LOCATION__||"+token+"['location'])") if prop=='location' else "(globalThis.__SITEPORT_URL_WINDOW__||document['defaultView'])" if token=='document' and prop=='defaultView' else None
+                if value and (k+3==len(tokens) or tokens[k+3][0] not in ('=','+=','-=','++','--')):
+                    edits.append((start,stop,value));k+=3;continue
+        if token=='location' and token not in shadowed and prev not in ('.','?.','#','delete') and after in ('.','?.','['):
+            # Leave shorthand/method/property names intact rather than guessing.
+            if not (prev in ('{',',') and after in (',','}','(')):
+                edits.append((start,end,"(globalThis.__SITEPORT_PAGE_LOCATION__||globalThis['location'])"))
+        k+=1
+    for start,end,value in reversed(edits):text=text[:start]+value+text[end:]
+    return text
+
+
 def game_context_host(host):
     host=(host or '').lower()
     return host.endswith('.gdn.poki.com') or host in ('yohoho.io','www.yohoho.io')
 
 
+def import_argument_end(text, start):
+    """Find one import argument without evaluating it. Fail closed on syntax
+    we cannot safely bound; this is deliberately not a JavaScript parser.
+    """
+    stack=[];j=start;n=len(text)
+    while j<n:
+        c=text[j]
+        if text.startswith('//',j):
+            end=text.find('\n',j+2);j=n if end<0 else end;continue
+        if text.startswith('/*',j):
+            end=text.find('*/',j+2)
+            if end<0:return None
+            j=end+2;continue
+        if c in "'\"`":
+            quote=c;j+=1
+            while j<n:
+                if text[j]=='\\':j+=2;continue
+                if quote=='`' and text.startswith('${',j):return None
+                if text[j]==quote:j+=1;break
+                j+=1
+            else:return None
+            continue
+        if c=='/':return None # ambiguous regexp/division: leave untouched
+        if c in '([{':stack.append(c)
+        elif c in ')]}':
+            if not stack:return j if c==')' else None
+            if '([{'.index(stack.pop())!=')]}'.index(c):return None
+        elif c==',' and not stack:return j
+        j+=1
+    return None
+
+
+def module_specifiers_rewrite(text, base, sid='', dynamic_router=False, logical_meta=False):
+    """Route module dependency syntax without guessing ordinary JS data.
+    Computed arguments retain their complete expression/evaluation; only the
+    resolved destination crosses the explicit import-routing boundary.
+    """
+    # import.meta is mutable. Never turn an application-written property into
+    # a string-literal assignment; ambiguous modules retain native identity.
+    if logical_meta and re.search(r'(?:\bdelete\s+|\+\+|--)\s*import\s*\.\s*meta\s*\.\s*url|import\s*\.\s*meta\s*\.\s*url\s*(?:=(?!=)|(?:\*\*|&&|\|\||\?\?|[+*/%&|^-])=|\+\+|--)',text):logical_meta=False
+    out=[];i=0;last='';n=len(text)
+    regex_after={'','(','[','{','=',':',',',';','!','?','&&','||','??','=>','return','throw','case','yield','delete','void','typeof','in','of'}
+    while i<n:
+        start=i;c=text[i]
+        if c.isspace():
+            i+=1;out.append(c);continue
+        if text.startswith('//',i):
+            end=text.find('\n',i);i=n if end<0 else end;out.append(text[start:i]);continue
+        if text.startswith('/*',i):
+            end=text.find('*/',i+2);i=n if end<0 else end+2;out.append(text[start:i]);continue
+        if c in "'\"`":
+            quote=c;i+=1
+            while i<n:
+                if ord(text[i])==92:i+=2;continue
+                if text[i]==quote:i+=1;break
+                i+=1
+            out.append(text[start:i]);last='literal';continue
+        if c=='/' and last in regex_after:
+            j=i+1;group=False
+            while j<n:
+                if ord(text[j])==92:j+=2;continue
+                if text[j] in '\r\n':break
+                if text[j]=='[':group=True
+                elif text[j]==']':group=False
+                elif text[j]=='/' and not group:
+                    j+=1
+                    while j<n and text[j].isalpha():j+=1
+                    i=j;break
+                j+=1
+            if i!=start:out.append(text[start:i]);last='literal';continue
+        if c.isalpha() or c in '_$':
+            i+=1
+            while i<n and (text[i].isalnum() or text[i] in '_$'):i+=1
+            token=text[start:i]
+            if logical_meta and token=='import' and last not in ('.','?.','#'):
+                meta=re.match(r'import\s*\.\s*meta\s*\.\s*url(?![\w$])',text[start:])
+                if meta:
+                    out.append(json.dumps(base));i=start+meta.end();last='literal';continue
+            if dynamic_router and token=='import' and last not in ('.','?.','#'):
+                opening=re.match(r'\s*\(',text[i:])
+                if opening:
+                    arg=i+opening.end();end=import_argument_end(text,arg)
+                    if end is not None and text[arg:end].strip():
+                        router=dynamic_router if isinstance(dynamic_router,str) else '_siteportImportURL'
+                        out.append(text[start:arg]+router+'('+text[arg:end]+','+json.dumps(base)+')')
+                        i=end;last='literal';continue
+            if token in ('import','from') and last not in ('.','?.','#'):
+                pattern=(r'(import\s*\(\s*)([\'"`])((?:https?://|/|\.\.?/)[^\'"`\n]+)\2(?=\s*(?:\)|,))' if token=='import' and re.match(r'\s*\(',text[i:]) else r'((?:from|import)\s*)([\'"`])((?:https?://|/|\.\.?/)[^\'"`\n]+)\2')
+                match=re.match(pattern,text[start:])
+                if match and '${' not in match[3] and chr(92) not in match[3]:
+                    out.append(match[1]+json.dumps(proxify(match[3].replace(' ','%20'),base,sid)))
+                    i=start+match.end();last='literal';continue
+            out.append(token)
+            last=token;continue
+        operator=next((v for v in ('?.','=>','&&','||','??','==','!=','++','--','+=','-=','*=','/=') if text.startswith(v,i)),c)
+        out.append(operator);i+=len(operator);last=operator
+    return ''.join(out)
+
+
 def js_rewrite(text, base, sid="", module_mode=False):
-    # Module/static path references only. Keep full endpoint URLs intact for SDK parsers.
-    def literal(m):
-        if '${' in m[2]: return m[0]
-        return m[1] + proxify(m[2], base, sid) + m[1]
-    # Emscripten pack metadata contains /assets/... virtual FS names, not URLs.
-    # On Poki game scripts, network API hooks handle actual resource URLs.
-    if not game_context_host(U.urlsplit(base).hostname):
-        text = re.sub(r'([\'"`])(/(?:assets|libs|static|_next|build|dist)/[^\s\'"`\\]*)\1', literal, text)
-    text = re.sub(r'((?:\bfrom\s*|\bimport\s*\(?\s*))([\'"`])((?:/|\.\.?/)[^\'"`\n]+)\2', lambda m: m[0] if '${' in m[3] else m[1] + json.dumps(proxify(m[3].replace(' ', '%20'), base, sid)), text)
+    # JavaScript strings are application data unless syntax identifies a module
+    # dependency. Ordinary asset paths are routed at fetch/XHR/DOM/Worker APIs,
+    # not guessed from prefixes such as /assets or /static.
+    selected_modules=module_mode and site_compat.logical_window_modules(base)
+    text = module_specifiers_rewrite(text,base,sid,dynamic_router=('_siteportImportURL' if selected_modules else 'globalThis.__SITEPORT_IMPORT_URL__') if module_mode else False,logical_meta=module_mode)
     # Poki's client router must read the destination location, not the
     # encoded transport path. Keep this site-specific and out of Croxy JS.
     if U.urlsplit(base).hostname in ('poki.com','www.poki.com','a.poki-cdn.com'):
@@ -615,20 +894,45 @@ def js_rewrite(text, base, sid="", module_mode=False):
         # the game's checks, string tables or function bodies.
         text=text.replace('import.meta.url',json.dumps(base))
         text='const window=globalThis.__SITEPORT_PAGE_WINDOW__||globalThis.window,document=window?window.document:globalThis.document,self=window||globalThis,location=self.location,Function=self.Function;\n'+text
-    elif game_context_host(host):
-        text=classic_context_rewrite(text)
+    elif module_mode and site_compat.logical_window_modules(base):
+        # Site adapter: a whole-document SPA router must read the upstream
+        # location, not this reverse proxy's encoded transport pathname.
+        bridge=json.dumps(scoped('/__up/compat-globals.js',sid))
+        text='import {pageWindow as window,pageSelf as self,pageSelf as globalThis,pageDocument as document,pageLocation as location,pageImportURL as _siteportImportURL} from '+bridge+';\n'+text
+    elif site_compat.url_identity_scripts(base):
+        text=url_identity_rewrite(text)
     elif host=='game-cdn.poki.com' and '/scripts/' in U.urlsplit(base).path and 'poki-sdk' in U.urlsplit(base).path:
         # These SDK bundles are classic self-contained IIFEs; keep exported
         # globals on the real Window through the facade's set trap.
         text=';(function(window,document,self,location,Function){\n'+text+'\n}).call(window,...((w)=>[w,w.document,w,w.location,w.Function])((window.__UP_CONFIG__&&new URL(window.__UP_CONFIG__.url).hostname.endsWith(".gdn.poki.com"))?window.__SITEPORT_PAGE_WINDOW__:window));'
-    # Preserve the previously tested MineFun compatibility adjustment.
-    if U.urlsplit(base).hostname == 'minefun.io':
-        text = text.replace('s_t=Kz===`minefun.io`||Kz.endsWith(`.minefun.io`)', 's_t=!0')
     return text
 
 
+def import_map_rewrite(text, base, sid=''):
+    """Route exact import-map destinations, not arbitrary JSON strings.
+    Prefix/scoped maps need a different namespace model and stay untouched.
+    """
+    try:
+        data=json.loads(text)
+        if not isinstance(data,dict) or not isinstance(data.get('imports'),dict):return text
+        entries={};changed=False
+        for key,value in data['imports'].items():
+            if not isinstance(value,str) or key.endswith('/') or value.endswith('/'):
+                entries[key]=value;continue
+            mapped_key=proxify(key,base,sid) if re.match(r'^(?:https?://|/|\.\.?/)',key) else key
+            mapped_value=proxify(value,base,sid)
+            entries[mapped_key]=mapped_value
+            changed=changed or mapped_key!=key or mapped_value!=value
+        if not changed:return text
+        data['imports']=entries
+        return json.dumps(data,ensure_ascii=True,separators=(',',':')).replace('<',r'\u003c')
+    except (ValueError,TypeError):return text
+
+
 class Rewriter(HTMLParser):
-    URL_ATTR = {'src', 'href', 'action', 'poster', 'data-src', 'data-href', 'formaction', 'background', 'cite'}
+    # data-* is application metadata, not a browser request destination.
+    # Route it only if the application assigns it to src/href/fetch later.
+    URL_ATTR = {'src', 'href', 'action', 'poster', 'formaction', 'background', 'cite'}
 
     def __init__(self, base, sid=""):
         super().__init__(convert_charrefs=False)
@@ -637,6 +941,7 @@ class Rewriter(HTMLParser):
         self.out = []
         self.mode = None
         self.json_script = False
+        self.importmap_script = False
         self.module_script = False
 
     def tag(self, tag, attrs, end=False):
@@ -658,7 +963,7 @@ class Rewriter(HTMLParser):
                     v = '_self'
                 elif k in self.URL_ATTR:
                     v = proxify(v, self.base, self.sid)
-                elif k in ('srcset', 'imagesrcset') and not v.startswith('data:'):
+                elif k in ('srcset', 'imagesrcset'):
                     v = srcset_rewrite(v,lambda u:proxify(u,self.base,self.sid))
                 elif k == 'style':
                     v = css_rewrite(v, self.base, self.sid)
@@ -670,6 +975,7 @@ class Rewriter(HTMLParser):
         self.out.append('<' + tag + (' ' + ' '.join(cleaned) if cleaned else '') + (' />' if end else '>'))
         if tag in ('script', 'style'):
             self.mode = tag
+            self.importmap_script = tag == 'script' and a.get('type','').strip().lower()=='importmap'
             self.module_script = tag == 'script' and a.get('type','').strip().lower()=='module'
             self.json_script = tag == 'script' and any(t in (a.get('type') or '') for t in ('json', 'importmap'))
 
@@ -680,6 +986,7 @@ class Rewriter(HTMLParser):
         if self.mode == tag: self.mode = None
     def handle_data(self, text):
         if self.mode == 'style': text = css_rewrite(text, self.base, self.sid)
+        elif self.mode == 'script' and self.importmap_script: text = import_map_rewrite(text,self.base,self.sid)
         elif self.mode == 'script' and not self.json_script: text = js_rewrite(text, self.base, self.sid, module_mode=self.module_script)
         self.out.append(text)
     def handle_entityref(self, name): self.out.append('&' + name + ';')
@@ -765,6 +1072,19 @@ class CroxyRewriter(HTMLParser):
     def handle_pi(self,text):self.out.append('<?'+text+'>')
 
 
+def preserve_resource_bytes(data, destination=''):
+    """A MIME label does not make an opaque resource into an HTML document.
+
+    Some public font/image endpoints return text/html for valid binary bodies.
+    Never decode/reparse those bytes; also preserve non-document media requests.
+    This is a pass-through guard, not a MIME override or content repair.
+    """
+    return destination in ('font','image','audio','video') or data.startswith((
+        b'wOF2', b'wOFF', b'OTTO', b'ttcf', b'\x00\x01\x00\x00',
+        b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'GIF87a', b'GIF89a',
+        b'RIFF', b'\x00asm', b'PK\x03\x04'))
+
+
 def html_has_markup(data):
     # A text/html response can be an exact-match API sentinel such as "OK".
     # Do not inject scripts into plaintext merely because of the MIME type.
@@ -772,6 +1092,7 @@ def html_has_markup(data):
 
 
 def rewrite(data, ct, base, sid="", economy=True, browser_cookies=None, croxy_bridge=False, module_mode=False):
+    if preserve_resource_bytes(data):return data
     kind=ct.lower()
     if 'html' in kind and not html_has_markup(data):return data
     if croxy_bridge and 'html' not in kind and 'css' not in kind:return data
@@ -785,6 +1106,7 @@ def rewrite(data, ct, base, sid="", economy=True, browser_cookies=None, croxy_br
         p.feed(text)
         text = ''.join(p.out)
         config_data={'url':base,'session':sid,'economy':economy}
+        if site_compat.url_identity_scripts(base):config_data['urlIdentity']=True
         if croxy_bridge:config_data.update(croxyBridge=True,croxyTransport='minimal-v1')
         if browser_cookies is not None:config_data.update(cookieBridge=True,browserCookies=browser_cookies)
         config = json.dumps(config_data, ensure_ascii=True).replace('<', '\\u003c')
@@ -867,6 +1189,65 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         return sent
 
+    def relay_binary(self, response, target, ct):
+        """Forward non-rewritten, non-cacheable bytes without buffering to EOF.
+
+        Unknown lengths use chunk framing: a limit/disconnect never becomes a
+        successful short download. Compressed bytes and Range metadata stay intact.
+        """
+        length_header=response.getheader('Content-Length')
+        length=int(length_header) if length_header is not None else None
+        if length is not None and (length < 0 or length > MAX_RESPONSE):
+            raise ValueError('Response exceeds this trial’s 64 MB per-request limit')
+        if length is not None and LIMITER.enabled:
+            remaining=LIMITER.byte_limit-LIMITER.snapshot(self.rate_key)['bytes']
+            if length>remaining:LIMITER.reserve(self.rate_key,length)
+        self.send_response(response.status)
+        self.send_header('Content-Type',ct)
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Connection','close')
+        self.send_header('X-SitePort-Server-ID',SERVER_ID)
+        self.send_header('Referrer-Policy','same-origin')
+        if length is None:self.send_header('Transfer-Encoding','chunked')
+        else:self.send_header('Content-Length',str(length))
+        safe_headers={'content-encoding','content-range','accept-ranges','content-disposition','vary'}
+        for k,v in response.getheaders():
+            if k.lower() in safe_headers:self.send_header(k,v)
+        if cookie_bridge.enabled(target) and self.headers.get('X-Up-Cookie-Bridge')=='1':
+            self.send_header('X-SitePort-Browser-Cookies',cookie_bridge.encode(self.browser_cookies(target)))
+        self.end_headers()
+        self._response_started=True
+        self.close_connection=True
+        total=0;sent=0;finished=False;reason='upstream-incomplete';started=time.monotonic();first_ms=None
+        try:
+            while time.monotonic()-started<600:
+                LIMITER.check(self.rate_key)
+                # read1 returns available bytes; read(n) waits to fill n or EOF.
+                chunk=response.read1(min(65536,MAX_RESPONSE-total+1))
+                if not chunk:
+                    finished=length is None or total==length
+                    reason='complete' if finished else 'upstream-incomplete'
+                    break
+                total+=len(chunk)
+                self.account('http',upstream_rx=len(chunk))
+                if total>MAX_RESPONSE:reason='response-size-limit';break
+                LIMITER.reserve(self.rate_key,len(chunk))
+                if length is None:self.wfile.write(('%x\r\n'%len(chunk)).encode('ascii'))
+                self.wfile.write(chunk)
+                self.account('http',client_tx=len(chunk));sent+=len(chunk)
+                if length is None:self.wfile.write(b'\r\n')
+                self.wfile.flush()
+                if first_ms is None:first_ms=round((time.monotonic()-started)*1000)
+            else:reason='stream-timeout'
+            if finished and length is None:
+                self.wfile.write(b'0\r\n\r\n');self.wfile.flush()
+        except RateLimited as e:
+            reason='bandwidth-limit'
+            event(self.sid,{'kind':'rate-limit','url':clean_url(target),'status':429,'message':e.reason+'; retry in '+str(e.retry)+' seconds; active binary stream closed'})
+        except (BrokenPipeError,ConnectionResetError):reason='client-disconnect'
+        finally:
+            event(self.sid,{'kind':'binary-stream','method':self.command,'url':clean_url(target),'status':response.status,'type':ct,'bytes':sent,'upstream_bytes':total,'ms':round((time.monotonic()-started)*1000),'first_byte_ms':first_ms,'complete':finished,'message':reason})
+
     def suppress(self, target, reason):
         self.account('http', suppressed=1)
         audio = reason == 'background-music'
@@ -882,6 +1263,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def session(self):
         self.original_path = self.path
+        self.module_directory_request=bool(re.match(r'^/[A-Za-z0-9_-]+/cA/[A-Za-z0-9_-]{20,80}/mD/',U.urlsplit(self.path).path))
+        self.worker_module=False
+        if self.headers.get('Sec-Fetch-Dest') in ('worker','sharedworker'):
+            worker_path=U.urlsplit(self.path)
+            if re.fullmatch(r'/[A-Za-z0-9_-]+/cA/[A-Za-z0-9_-]{20,80}/(?:mD/[A-Za-z0-9_-]+/)?dQ/[A-Za-z0-9_-]+={0,2}/?',worker_path.path):
+                fields=worker_path.query.split('&') if worker_path.query else []
+                markers=[v for v in fields if U.unquote_plus(v.partition('=')[0])=='__sp_worker_module']
+                if markers:
+                    if len(markers)!=1 or markers[0]!='__sp_worker_module=1':raise ValueError('Invalid worker module metadata')
+                    self.worker_module=True
+                    self.path=U.urlunsplit(('', '',worker_path.path,'&'.join(v for v in fields if v not in markers),worker_path.fragment))
         self.websocket_source_origin=None
         if self.headers.get('Upgrade','').lower()=='websocket':
             self.path,self.websocket_source_origin=websocket_source(self.path)
@@ -946,7 +1338,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/siteport-cache-sw.js':
             self.reply(200, (ROOT / 'cache-sw.js').read_bytes(), 'text/javascript; charset=utf-8', [('Service-Worker-Allowed', '/')])
             return
-        if path in ('/__up/runtime.js', '/__up/diagnostics.js', '/__up/app.js', '/__up/chatgpt-cookies.js'):
+        if path in ('/__up/runtime.js', '/__up/diagnostics.js', '/__up/app.js', '/__up/chatgpt-cookies.js', '/__up/compat-globals.js'):
             self.reply(200, (ROOT / path.rsplit('/', 1)[-1]).read_bytes(), 'text/javascript; charset=utf-8')
             return
         if path.startswith('/__up/navigate/'):
@@ -987,15 +1379,23 @@ class Handler(BaseHTTPRequestHandler):
             self.state['economy'] = settings['economy']
             self.reply(200, json.dumps({'economy': self.state['economy']}).encode(), 'application/json')
             return
+        if path == '/__up/ping':
+            if self.command not in ('GET','HEAD'):
+                self.reply(405,b'',headers=[('Allow','GET, HEAD')])
+                return
+            elapsed=max(0,(time.perf_counter()-getattr(self,'request_started',time.perf_counter()))*1000)
+            self.reply(204,b'',headers=[('X-SitePort-Probe','pong-v1'),('Server-Timing','siteport;dur=%.3f'%elapsed)])
+            return
         if path == '/__up/state':
             query=U.parse_qs(U.urlsplit(self.path).query)
             since = max(0, int(query.get('since', ['0'])[0]))
+            include_events=query.get('events',['1'])[0]!='0'
             selected_site=site_origin(b64decode_url(query['site64'][0]) if query.get('site64') else query.get('site',[''])[0])
             selected_stats=site_stats_for(self.rate_key,selected_site)
             with LOCK:
-                entries = [e for e in self.state['events'] if e['id'] > since][:300]
+                entries = [e for e in self.state['events'] if e['id'] > since][:300] if include_events else []
                 cursor = entries[-1]['id'] if entries else since
-                payload = {'limits': LIMITER.snapshot(self.rate_key), 'settings': {'economy': self.state.get('economy', True)}, 'server_id': SERVER_ID, 'cursor': cursor, 'events': entries,
+                payload = {'limits': LIMITER.snapshot(self.rate_key), 'settings': {'economy': self.state.get('economy', True)}, 'server_id': SERVER_ID, 'cursor': cursor, 'events': entries, 'events_included': include_events,
                            'stats': stats_snapshot(self.state['stats']), 'client_stats': stats_snapshot(client_stats_for(self.rate_key)),
                            'stats_scope': 'client-ip-since-server-start',
                            'meter_info': meter_identity(self.client_address[0],self.headers.get('X-Forwarded-For',''),self.rate_key),
@@ -1179,7 +1579,8 @@ class Handler(BaseHTTPRequestHandler):
             ct = r.getheader('Content-Type', 'application/octet-stream')
             if google_host(p.hostname) and p.path.startswith('/sorry'):
                 event(self.sid,{'kind':'google-challenge','url':clean_url(target),'status':r.status,'message':'Google側の確認画面です。ネットワーク/IPの判定であり、iframe制限の解除だけでは解決しません。確認を自動回避する機能はありません。'})
-            if ct.lower().startswith('text/event-stream'):
+            stream_type=ct.split(';',1)[0].strip().lower()
+            if stream_type in ('text/event-stream','application/x-ndjson','application/ndjson','application/vnd.openai.conversation-source+ndjson'):
                 stream_encoding=r.getheader('Content-Encoding','').lower()
                 if stream_encoding not in ('','identity','gzip','deflate'):raise ValueError('Unsupported stream compression')
                 self.send_response(r.status)
@@ -1191,7 +1592,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header('X-SitePort-Browser-Cookies',cookie_bridge.encode(self.browser_cookies(target)))
                 self.end_headers()
                 self.close_connection = True
-                event(self.sid, {'kind': 'sse-open', 'url': clean_url(target), 'status': r.status})
+                event(self.sid, {'kind': 'sse-open' if stream_type=='text/event-stream' else 'ndjson-open', 'url': clean_url(target), 'status': r.status})
                 until = time.monotonic() + 600
                 while time.monotonic() < until:
                     chunk = r.read1(8192)
@@ -1210,6 +1611,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if content_length and int(content_length) > MAX_RESPONSE and self.command != 'HEAD':
                 raise ValueError('Response exceeds this trial’s 64 MB per-request limit')
+            # Stream uncached binary fetches, not HTML/scripts or structured API
+            # bodies. Keep existing small-asset cache, rewriting and atomic limits.
+            binary_type=stream_type=='application/octet-stream' or stream_type.startswith(('audio/','video/'))
+            cc=r.getheader('Cache-Control','').lower()
+            binary_stream=(self.command=='GET' and r.status in (200,206) and binary_type
+                           and self.headers.get('Sec-Fetch-Dest','') not in ('document','iframe','script','style','worker','sharedworker','serviceworker')
+                           and hasattr(r,'read1') and (not cacheable or any(x in cc for x in ('no-store','no-cache','private'))
+                                                       or content_length is None or int(content_length)>=4*1024*1024))
+            if binary_stream:
+                self.relay_binary(r,target,ct)
+                return
             phase=time.monotonic()
             data = r.read(MAX_RESPONSE + 1)
             reusable=not getattr(r,'will_close',True) and len(data)<=MAX_RESPONSE and getattr(r,'isclosed',lambda:True)()
@@ -1226,17 +1638,35 @@ class Handler(BaseHTTPRequestHandler):
                 event(self.sid, {'kind': 'http-trace-response', 'url': clean_url(target), 'trace_id': trace_id,
                                  'message': '配信元の応答（書換前）。本文抜粋は入口エラーHTMLの表示テキストのみ。',
                                  **http_trace.response(r, data, ct, c)})
-            if access_diagnostics.enabled(target):
-                denial = access_diagnostics.classify(r.status, r.getheaders(), data, headers)
-                if denial:
-                    event(self.sid, {'kind': 'upstream-denial', 'url': clean_url(target),
-                                     'status': r.status, **denial})
+            # Classify explicit denial signals for every destination, not just
+            # one site. classify() returns immediately on ordinary responses;
+            # no body/header secrets are retained and no retries are triggered.
+            denial = access_diagnostics.classify(r.status, r.getheaders(), data, headers)
+            if denial:
+                event(self.sid, {'kind': 'upstream-denial', 'url': clean_url(target),
+                                 'status': r.status, **denial})
             phase=time.monotonic()
             croxy_script=croxy_bridge and ct.lower().startswith(TEXT) and 'html' not in ct.lower() and 'css' not in ct.lower()
-            transformed = ct.lower().startswith(TEXT) and not croxy_script and not ('html' in ct.lower() and not html_has_markup(data))
+            # fetch/XHR HTML is application data, not a new browsing context.
+            # Injecting a page runtime mutates exact-match templates and resolves
+            # relative template URLs against the asset path instead of the page
+            # that inserts them. DOM insertion hooks handle that later.
+            html_data = ('html' in ct.lower() and self.headers.get('Sec-Fetch-Dest') == 'empty' and not croxy_bridge)
+            opaque_resource = preserve_resource_bytes(data, self.headers.get('Sec-Fetch-Dest',''))
+            transformed = not opaque_resource and ct.lower().startswith(TEXT) and not croxy_script and not html_data and not ('html' in ct.lower() and not html_has_markup(data))
             if transformed and self.command != 'HEAD':
-                data = rewrite(data, ct, target, self.sid, self.state.get('economy', True), self.browser_cookies(target) if cookie_bridge.enabled(target) and 'html' in ct.lower() else None, croxy_bridge=croxy_bridge,module_mode=self.headers.get('Sec-Fetch-Mode')=='cors')
+                data = rewrite(data, ct, target, self.sid, self.state.get('economy', True), self.browser_cookies(target) if cookie_bridge.enabled(target) and 'html' in ct.lower() else None, croxy_bridge=croxy_bridge,module_mode=self.worker_module or self.headers.get('Sec-Fetch-Mode')=='cors')
                 ct = ct.split(';')[0] + '; charset=utf-8'
+            if (self.headers.get('Sec-Fetch-Dest') in ('worker','sharedworker')
+                    and ct.lower().startswith(('application/javascript','text/javascript','application/ecmascript','text/ecmascript'))
+                    and not croxy_bridge and self.command!='HEAD' and r.status==200):
+                # Workers have their own global scope; page hooks do not follow.
+                # A module imports the bridge as a dependency; classic workers
+                # synchronously load it before any upstream code executes.
+                bridge=json.dumps(scoped('/__up/runtime.js',self.sid))
+                prefix=('import '+bridge+';\n') if (self.worker_module or self.headers.get('Sec-Fetch-Mode')=='cors') else ('importScripts('+bridge+');\n')
+                data=prefix.encode('utf-8')+data
+                transformed=True
             if croxy_script and p.path=='/__cpa.sw.js' and self.command!='HEAD':
                 # Keep the proprietary worker program unchanged after our prefix.
                 data=("importScripts("+json.dumps(scoped('/__up/runtime.js',self.sid))+");\n").encode()+data
@@ -1251,6 +1681,12 @@ class Handler(BaseHTTPRequestHandler):
                     v=re.sub(r'(?i)(url\s*=\s*)(.*)',lambda m:m[1]+(croxy_proxify if croxy_bridge else proxify)(m[2].strip('\'"'),target,self.sid),v)
                 if k.lower() == 'location': v = (croxy_proxify if croxy_bridge else proxify)(v, target, self.sid)
                 extra.append((k, v))
+            # Opaque sandbox workers can import upstream-public modules. Restore
+            # only the upstream's explicit wildcard permission, never reflect an
+            # arbitrary Origin or add credentials to an isolated frame.
+            if (self.module_directory_request and r.getheader('Access-Control-Allow-Origin')=='*'
+                    and ct.lower().startswith(('application/javascript','text/javascript','application/ecmascript','text/ecmascript'))):
+                extra.append(('Access-Control-Allow-Origin','*'))
             extra.append(('Referrer-Policy', 'same-origin'))
             if croxy_bridge and 'html' in ct.lower():
                 # Encoded internal paths must never be sent to a virtual gateway
@@ -1273,7 +1709,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get('Sec-Fetch-Dest') in ('document', 'iframe'):
                 self.state['last'] = target
             browser_cache = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie')), any(k.lower() in ('authorization', 'cookie') for k in headers)) if r.status == 200 else 'no-store'
-            if mirror_cookies or croxy_script:browser_cache='no-store'
+            if mirror_cookies or croxy_script or self.headers.get('Sec-Fetch-Dest') in ('worker','sharedworker'):browser_cache='no-store'
             phase=time.monotonic()
             sent = self.reply(r.status, data, ct, extra, cache=browser_cache)
             timings['encode_send']=round((time.monotonic()-phase)*1000)
@@ -1365,6 +1801,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def dispatch(self):
+        self.request_started=time.perf_counter()
         try:
             self.handle_request()
         except RateLimited as e:
@@ -1375,12 +1812,19 @@ class Handler(BaseHTTPRequestHandler):
         except SessionExpired as e:
             self.reply(410, str(e).encode())
         except (ValueError, UnicodeError) as e:
+            if getattr(self,'_response_started',False):
+                self.close_connection=True
+                return
             if hasattr(self, 'sid'):
                 event(self.sid, {'kind': 'request-error', 'url': clean_url(self.path), 'status': 400, 'message': str(e)[:250]})
             self.reply(400, ('SitePort: ' + str(e)).encode())
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception as e:
+            if getattr(self,'_response_started',False):
+                self.close_connection=True
+                if hasattr(self,'sid'):event(self.sid,{'kind':'proxy-error','url':clean_url(self.path),'message':'Binary stream closed: '+type(e).__name__})
+                return
             if hasattr(self, 'sid'):
                 event(self.sid, {'kind': 'proxy-error', 'url': clean_url(self.path), 'message': type(e).__name__ + ': ' + str(e)[:250]})
             try: self.reply(502, ('SitePort upstream error: ' + type(e).__name__ + ': ' + str(e)[:250]).encode())
@@ -1391,5 +1835,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     print('SitePort experimental reverse proxy on 0.0.0.0:' + str(PORT), flush=True)
+    print('Page/bandwidth rate limits: '+('ON' if LIMITER.enabled else 'OFF (explicit preview setting; metering retained)'),flush=True)
     print('Public HTTP/HTTPS destinations only; no account-safety or universal-compatibility guarantee.', flush=True)
     Server(('0.0.0.0', PORT), Handler).serve_forever()

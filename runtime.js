@@ -1,5 +1,6 @@
 // URL-safe Base64 wire transport. Full destination URL is one padded token.
 var SPB64=(()=>{
+ const URL=globalThis.URL; // transport decoding must never invoke the page-facing URL adapter
  const wireOrigin=new URL(globalThis.location.href);
  const enc=s=>{let b='';for(const x of new TextEncoder().encode(s))b+=String.fromCharCode(x);return btoa(b).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');};
  const full=s=>{const t=enc(s);return t+'='.repeat((4-t.length%4)%4);};
@@ -8,7 +9,14 @@ var SPB64=(()=>{
   const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/([A-Za-z0-9_-]+)\/cA\/([A-Za-z0-9_-]{20,80})(\/.*)?$/);if(!m)return raw;
   const o=new URL(dec(m[1]));if(!['http:','https:'].includes(o.protocol)||o.pathname!=='/'||o.search||o.hash||o.username||o.password)return raw;
   let path,query;
-  if((m[3]||'').startsWith('/dQ/')){
+  if((m[3]||'').startsWith('/mD/')){
+   const parts=m[3].slice(4).split('/'),directory=new URL(dec(parts.shift()));
+   if(directory.origin!==o.origin||directory.search||directory.hash||directory.username||directory.password||!directory.pathname.endsWith('/'))return raw;
+   let t;if(parts.length===1&&parts[0]==='')t=directory;
+   else if(parts.length===2&&parts[0]==='dQ')t=new URL(dec(parts[1]));else return raw;
+   if(t.origin!==directory.origin||!t.pathname.startsWith(directory.pathname)||t.username||t.password)return raw;
+   path=t.pathname;query=t.search.slice(1);if(u.search)query+=(query?'&':'')+u.search.slice(1);
+  }else if((m[3]||'').startsWith('/dQ/')){
    const parts=m[3].slice(4).split('/');let t=new URL(dec(parts.shift()));if(t.origin!==o.origin||t.username||t.password)return raw;
    if(parts.some(Boolean))t=new URL(parts.join('/'),t);if(t.origin!==o.origin)return raw;
    path=t.pathname;query=t.search.slice(1);if(u.search)query+=(query?'&':'')+u.search.slice(1);
@@ -19,15 +27,100 @@ var SPB64=(()=>{
   u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
   u.pathname='/s/'+m[2]+'/p/'+o.protocol.slice(0,-1)+'/'+o.host+path;u.search=query?'?'+query:'';return u.href;
  }catch{return String(value);}};
+ const directoryContains=(target,directory)=>{try{
+  const t=new URL(target),d=new URL(directory);if(t.origin!==d.origin||d.search||d.hash||!d.pathname.endsWith('/')||t.username||t.password)return false;
+  const paths=[t.pathname,d.pathname].map(raw=>{let v=raw;for(let i=0;i<5;i++){const n=decodeURIComponent(v);if(n===v)return v;v=n;}throw Error('nested encoding');});
+  if(paths.some(v=>v.includes('\\')||v.includes('//')||v.split('/').some(x=>x==='.'||x==='..')))return false;
+  return paths[0].startsWith(paths[1]);
+ }catch{return false;}};
  const pack=value=>{try{
   const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);if(!m)return raw;
   const o=m[2]+'://'+m[3],path=m[4]||'/',target=o+path+u.search;
   u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
-  u.pathname='/'+enc(o)+'/cA/'+m[1]+'/dQ/'+full(target)+(path.endsWith('/')?'/':'');u.search='';return raw.startsWith('/')?u.pathname+u.hash:u.href;
+  const directory=new URL('./',target).href;
+  u.pathname='/'+enc(o)+'/cA/'+m[1]+'/'+(directoryContains(target,directory)?'mD/'+enc(directory)+'/dQ/'+full(target):'dQ/'+full(target)+(path.endsWith('/')?'/':''));u.search='';return raw.startsWith('/')?u.pathname+u.hash:u.href;
  }catch{return String(value);}};
- return {enc,full,dec,pack,unpack,url:value=>new URL(unpack(value),globalThis.location.href)};
+ const moduleURL=(value,directoryOnly=false)=>{try{
+  const raw=String(value),u=new URL(unpack(raw),globalThis.location.href),m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);if(!m)return raw;
+  const t=new URL(m[2]+'://'+m[3]+(m[4]||'/')+u.search),directory=new URL('./',t);
+  if(!directoryContains(t.href,directory.href))return pack(u.href);
+  const prefix='/'+enc(t.origin)+'/cA/'+m[1]+'/mD/'+enc(directory.href)+'/';
+  return u.origin+prefix+(directoryOnly?'':'dQ/'+full(t.href))+u.hash;
+ }catch{return String(value);}};
+ return {enc,full,dec,pack,unpack,moduleURL,url:value=>new URL(unpack(value),globalThis.location.href)};
 })();
-if(typeof window==='undefined'&&typeof ServiceWorkerGlobalScope!=='undefined'){
+// Keep native Response/body/stream semantics while exposing the logical final
+// URL (including redirects). A Proxy would fail native Response branding.
+function siteportResponse(response,decode){
+ try{
+  if(!response.url)return response;
+  const logical=decode(response.url);
+  if(!logical||logical===response.url)return response;
+  const clone=response.clone.bind(response);
+  Object.defineProperty(response,'url',{configurable:true,get:()=>logical});
+  Object.defineProperty(response,'clone',{configurable:true,value:()=>siteportResponse(clone(),decode)});
+ }catch{}
+ return response;
+}
+function siteportXHRURL(proto,decode){
+ const d=Object.getOwnPropertyDescriptor(proto,'responseURL');
+ if(d?.get&&d.configurable)Object.defineProperty(proto,'responseURL',{...d,get(){const raw=d.get.call(this);return raw?(decode(raw)||raw):raw;}});
+}
+if(typeof window==='undefined'&&typeof WorkerGlobalScope!=='undefined'&&typeof ServiceWorkerGlobalScope==='undefined'){
+// Dedicated/shared workers have independent fetch/XHR globals. The browser's
+// native relative resolver cannot treat a full-URL Base64 token as a directory.
+// Derive the logical script base, but leave the native worker identity intact.
+(()=>{
+ 'use strict';
+ const g=globalThis,NativeURL=URL,realURL=new NativeURL(g.location.href),decoded=new NativeURL(SPB64.unpack(realURL.href));
+ const m=decoded.pathname.match(/^(\/s\/[A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);
+ if(!m)return;
+ const scope=m[1],origin=realURL.origin,base=m[2]+'://'+m[3]+(m[4]||'/')+decoded.search;
+ const unpack=value=>{const u=new NativeURL(SPB64.unpack(String(value)),realURL);const p=u.pathname.match(/^\/s\/[A-Za-z0-9_-]{20,80}\/p\/(https?)\/([^/]+)(\/.*)?$/);return u.origin===origin&&p?p[1]+'://'+p[2]+(p[3]||'/')+u.search+u.hash:null;};
+ const route=value=>{
+  const raw=String(value),logical=unpack(raw);let u=new NativeURL(logical||raw,base);
+  if(!['http:','https:'].includes(u.protocol))return raw;
+  if(u.origin===origin){
+   if(u.pathname.startsWith(scope+'/__up/'))return u.href;
+   u=new NativeURL(u.pathname+u.search+u.hash,base);
+  }
+  return SPB64.pack(origin+scope+'/p/'+u.protocol.slice(0,-1)+'/'+u.host+u.pathname+u.search+u.hash);
+ };
+ Object.defineProperty(g,'__SITEPORT_IMPORT_URL__',{configurable:true,value:(value,base)=>{
+  const raw=String(value);if(!/^(?:[a-z][a-z0-9+.-]*:|\/|\.\.?\/)/i.test(raw))return raw;
+  return route(new NativeURL(raw,base).href);
+ }});
+ // Selected module adapters must see the same logical source identity in
+ // Window and Worker. Keep native WorkerLocation and protocol checks intact.
+ const logicalWorkerLocation=new NativeURL(base);logicalWorkerLocation.searchParams.delete('__sp_worker_module');
+ Object.defineProperty(g,'__SITEPORT_PAGE_LOCATION__',{configurable:true,value:logicalWorkerLocation});
+ if(g.Request){const NativeRequest=g.Request;g.Request=new Proxy(NativeRequest,{construct(T,args,newTarget){if(typeof args[0]==='string'||args[0] instanceof NativeURL)args[0]=route(args[0]);return Reflect.construct(T,args,newTarget);}});}
+ if(g.fetch){const native=g.fetch.bind(g),RequestType=g.Request;
+  g.fetch=(input,init)=>{const raw=typeof input==='string'||input instanceof NativeURL?String(input):input.url;
+   const headers=new Headers(init?.headers||(input instanceof RequestType?input.headers:undefined));
+   const mapped=route(raw),transport=new NativeURL(mapped,realURL);
+   if(transport.origin===origin&&unpack(mapped)){
+    if(headers.has('Authorization')){headers.set('X-Up-Authorization',headers.get('Authorization'));headers.delete('Authorization');}
+    headers.set('X-Up-Origin',new NativeURL(base).origin);
+   }
+   const source=input instanceof RequestType?(input.url===mapped?input:new RequestType(mapped,input)):mapped;
+   return native(source,{...init,headers}).then(r=>siteportResponse(r,unpack));
+  };
+ }
+ if(g.XMLHttpRequest){siteportXHRURL(XMLHttpRequest.prototype,unpack);const open=XMLHttpRequest.prototype.open,send=XMLHttpRequest.prototype.send,set=XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.open=function(method,url,...rest){this.__upWorkerURL=route(url);return open.call(this,method,this.__upWorkerURL,...rest);};
+  XMLHttpRequest.prototype.setRequestHeader=function(k,v){return set.call(this,String(k).toLowerCase()==='authorization'&&unpack(this.__upWorkerURL)?'X-Up-Authorization':k,v);};
+  XMLHttpRequest.prototype.send=function(body){if(unpack(this.__upWorkerURL))set.call(this,'X-Up-Origin',new NativeURL(base).origin);return send.call(this,body);};
+ }
+ if(g.importScripts){const native=g.importScripts.bind(g);g.importScripts=(...urls)=>native(...urls.map(route));}
+ for(const name of ['Worker','SharedWorker']){if(!g[name])continue;const Native=g[name];g[name]=new Proxy(Native,{construct(T,args){args[0]=route(args[0]);if(args[1]?.type==='module'){const u=new URL(args[0],globalThis.location.href);if(['http:','https:'].includes(u.protocol)){u.searchParams.set('__sp_worker_module','1');args[0]=u.href;}}return Reflect.construct(T,args);}});}
+ let resolvingWorkerURL=false;
+ g.URL=new Proxy(NativeURL,{construct(T,args,newTarget){
+  if(!resolvingWorkerURL&&args.length>1){resolvingWorkerURL=true;try{const logical=unpack(args[1]);if(logical&&!/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(String(args[0])))args=[SPB64.moduleURL(route(new NativeURL(String(args[0]),logical).href),new NativeURL(String(args[0]),logical).pathname.endsWith('/'))];}finally{resolvingWorkerURL=false;}}
+  return Reflect.construct(T,args,newTarget);
+ }});
+})();
+}else if(typeof window==='undefined'&&typeof ServiceWorkerGlobalScope!=='undefined'){
 // A path-scoped nested worker. This is compatibility isolation, not an origin security boundary.
 (()=>{
  'use strict';
@@ -78,6 +171,8 @@ if(typeof window==='undefined'&&typeof ServiceWorkerGlobalScope!=='undefined'){
 }else{
 (()=>{
 'use strict';
+const URL=window.URL; // internal routing always uses native URL semantics
+const SPB64=window.SPB64; // later diagnostic scripts must not replace this closure's wire codec
 const cfg=window.__UP_CONFIG__||{},initial=cfg.url;if(!initial)return;
 const origin=location.origin,scope=cfg.session?'/s/'+cfg.session:'';
 const strip=p=>p.replace(/^\/s\/[A-Za-z0-9_-]{20,80}(?=\/)/,'');
@@ -138,6 +233,47 @@ function route(value,ws=false){
   return SPB64.pack(protocol+'//'+location.host+scope+'/p/'+scheme+'/'+u.host+(u.pathname||'/')+u.search+u.hash);
  }catch{return String(value);}
 }
+// Explicit module adapters use this only at the native import boundary.
+Object.defineProperty(window,'__SITEPORT_ROUTE_IMPORT__',{configurable:true,value:route});
+// Computed import specifiers are communication destinations, not arbitrary
+// application strings. Keep bare names for the browser's import map resolver.
+Object.defineProperty(window,'__SITEPORT_IMPORT_URL__',{configurable:true,value:(value,base)=>{
+ const raw=String(value);if(!/^(?:[a-z][a-z0-9+.-]*:|\/|\.\.?\/)/i.test(raw))return raw;
+ return route(new URL(raw,base).href);
+}});
+
+// Native module code may resolve computed imports with new URL(name,
+// import.meta.url). The final Base64 token is a file component, not an
+// upstream directory: native resolution alone would discard that token.
+// Repair only relative references with a recognized transport base. Keep
+// absolute URLs, ordinary bases and Croxy's own virtualization untouched.
+if(!cfg.croxyBridge){
+ const NativeURL=window.URL;let resolvingModuleURL=false;
+ window.URL=new Proxy(NativeURL,{construct(Target,args,newTarget){
+  if(cfg.urlIdentity&&!resolvingModuleURL&&args.length){
+   resolvingModuleURL=true;
+   try{
+    const decode=value=>{const raw=String(value);return /\/(?:[A-Za-z0-9_-]+\/cA\/|s\/[^/]+\/p\/)/.test(raw)?unroute(raw):null;};
+    const target=decode(args[0]),base=args.length>1&&args[1]!==undefined?decode(args[1]):null;
+    if(target||base)return Reflect.construct(Target,[target||args[0],...(args.length>1?[base||args[1]]:[])],newTarget);
+   }finally{resolvingModuleURL=false;}
+  }
+  if(!resolvingModuleURL&&args.length>1&&args[1]!==undefined){
+   const base=String(args[1]);
+   if(base.includes('/cA/')||/\/s\/[^/]+\/p\//.test(base)){
+    resolvingModuleURL=true;
+    try{
+     const logicalBase=unroute(base),raw=String(args[0]);
+     if(logicalBase&&!/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(raw)&&!/^\/(?:[A-Za-z0-9_-]+\/cA\/|s\/[^/]+\/p\/)/.test(raw)){
+      const resolved=new NativeURL(raw,logicalBase);
+      if(['http:','https:'].includes(resolved.protocol))return Reflect.construct(Target,[SPB64.moduleURL(route(resolved.href),resolved.pathname.endsWith('/')&&!resolved.search&&!resolved.hash)],newTarget);
+     }
+    }finally{resolvingModuleURL=false;}
+   }
+  }
+  return Reflect.construct(Target,args,newTarget);
+ }});
+}
 // Document identity is an application-facing value, not a transport address.
 // Apply this for every ordinary upstream, including Unity's wasm->JS bridge;
 // a per-game bundle rewrite cannot reach those native Document.URL reads.
@@ -154,14 +290,25 @@ if(!cfg.croxyBridge){
 // browser Location and all browser-facing URLs remain encoded and same-origin.
 const logicalLocation=new Proxy({}, {get(t,k){
  const u=new URL(page);if(k==='assign')return v=>location.assign(route(v));if(k==='replace')return v=>location.replace(route(v));if(k==='reload')return ()=>location.reload();if(k===Symbol.toPrimitive||k==='toString'||k==='valueOf')return ()=>page;return u[k];
-},set(t,k,v){if(k==='href'){location.assign(route(v));return true;}const u=new URL(page);u[k]=v;location.assign(route(u.href));return true;}});
+},set(t,k,v){if(k==='href'){location.assign(route(v));return true;}const u=new URL(page);u[k]=v;location.assign(route(u.href));return true;},
+// Libraries copy Location properties with `key in location` or Object.keys.
+// Reads alone are insufficient: an empty facade silently loses its origin.
+has(t,k){return k in location;},ownKeys(){return Reflect.ownKeys(location);},
+getOwnPropertyDescriptor(t,k){const d=Reflect.getOwnPropertyDescriptor(location,k);return d?{configurable:true,enumerable:d.enumerable,writable:true,value:logicalLocation[k]}:undefined;}});
 Object.defineProperty(window,'__SITEPORT_PAGE_LOCATION__',{configurable:true,value:logicalLocation});
 const boundPageMethods=new WeakMap();
 function pageMethod(value,receiver){
  // Error/reporting SDKs wrap native methods in ordinary functions with a
  // .prototype. That does not make addEventListener a constructor: retain its
  // real Window/Document receiver through those wrappers too.
- if(typeof value!=='function'||(value.prototype&&/^[A-Z]/.test(value.name)))return value;
+ if(typeof value!=='function')return value;
+ // Property-assigned anonymous classes can have an empty name. Binding them
+ // removes .prototype and breaks `class Child extends self.Base`. Class
+ // prototype descriptors are non-writable (also through transparent proxies).
+ // Keep class/constructor identity; ordinary SDK-wrapped DOM methods still
+ // need the real receiver and must continue to use native bind below.
+ const prototype=Object.getOwnPropertyDescriptor(value,'prototype');
+ if(prototype&&(!prototype.writable||/^[A-Z]/.test(value.name)))return value;
  let m=boundPageMethods.get(receiver);if(!m){m=new WeakMap();boundPageMethods.set(receiver,m);}
  // A native bound function also preserves postMessage's incumbent caller
  // realm. A JavaScript apply trap here would change the apparent sender.
@@ -188,6 +335,26 @@ logicalWindow=new Proxy({}, {get(t,k){
  return pageMethod(Reflect.get(window,k,window),window);
 },set(t,k,v){if(k==='location'){location.assign(route(v));return true;}return Reflect.set(window,k,v,window);},has(t,k){return k in window;},ownKeys(){return Reflect.ownKeys(window);},getOwnPropertyDescriptor(t,k){const d=Reflect.getOwnPropertyDescriptor(window,k);return d?{configurable:true,enumerable:d.enumerable,writable:true,value:logicalWindow[k]}:undefined;},getPrototypeOf(){return Reflect.getPrototypeOf(window);}});
 Object.defineProperty(window,'__SITEPORT_PAGE_WINDOW__',{configurable:true,value:logicalWindow});
+// URL-only adapters sometimes obtain their Window through document.defaultView.
+// Keep a native Document and all ordinary globals; only this explicit read
+// boundary gets a location facade. No page-wide Window/Function replacement.
+const urlWindow=new Proxy({}, {get(t,k){
+ if(k==='location')return logicalLocation;
+ return pageMethod(Reflect.get(window,k,window),window);
+},set(t,k,v){if(k==='location'){location.assign(route(v));return true;}return Reflect.set(window,k,v,window);}});
+Object.defineProperty(window,'__SITEPORT_URL_WINDOW__',{configurable:true,value:urlWindow});
+
+// Resolve Request's relative URL at construction, before the native browser
+// can resolve it against an opaque encoded script/page path. Keep native
+// Request objects, clone/body semantics and subclass newTarget unchanged.
+// Croxy owns its Request virtualization; do not introduce a second layer.
+if(!cfg.croxyBridge&&window.Request){
+ const NativeRequest=window.Request;
+ window.Request=new Proxy(NativeRequest,{construct(Target,args,newTarget){
+  if(typeof args[0]==='string'||args[0] instanceof URL)args[0]=route(args[0]);
+  return Reflect.construct(Target,args,newTarget);
+ }});
+}
 const nativeFetch=window.fetch.bind(window);
 // Keep SitePort's own log/control channel outside both sets of site hooks.
 // This is not a security boundary; it only avoids recursive proxying/logging.
@@ -201,8 +368,9 @@ window.fetch=function(input,init){
   h.set('X-Up-Origin',new URL(page).origin);
  }
  const source=input instanceof Request?(u!==input.url?new Request(u,input):input):u;
- return nativeFetch(source,{...init,headers:h});
+ return nativeFetch(source,{...init,headers:h}).then(r=>siteportResponse(r,unroute));
 };
+siteportXHRURL(XMLHttpRequest.prototype,unroute);
 const open=XMLHttpRequest.prototype.open,set=XMLHttpRequest.prototype.setRequestHeader,send=XMLHttpRequest.prototype.send;
 XMLHttpRequest.prototype.open=function(m,u,...rest){this.__upURL=route(u);return open.call(this,m,this.__upURL,...rest);};
 XMLHttpRequest.prototype.setRequestHeader=function(k,v){return set.call(this,k.toLowerCase()==='authorization'?'X-Up-Authorization':k,v);};
@@ -213,16 +381,16 @@ if(window.WebSocket){const Native=window.WebSocket;window.WebSocket=new Proxy(Na
  // Native WebSocket exposes neither custom request headers nor a Referer.
  // Carry the original source origin as transport metadata, not as part of
  // the upstream URL/query or Sec-WebSocket-Protocol. Croxy owns its own layer.
- if(!cfg.croxyBridge){const u=new URL(args[0],location.href);if(u.host===location.host&&/\/[A-Za-z0-9_-]+\/cA\/[A-Za-z0-9_-]{20,80}\/dQ\//.test(u.pathname)){
+ if(!cfg.croxyBridge){const u=new URL(args[0],location.href);if(u.host===location.host&&/\/[A-Za-z0-9_-]+\/cA\/[A-Za-z0-9_-]{20,80}\/(?:mD\/[A-Za-z0-9_-]+\/)?dQ\//.test(u.pathname)){
   u.searchParams.set('__sp_ws_source',SPB64.enc(new URL(page).origin));args[0]=u.href;
  }}
  const sock=Reflect.construct(Target,args),u=args[0];notify('ws-connect',u);sock.addEventListener('open',()=>notify('ws-open',u));sock.addEventListener('error',()=>notify('ws-error',u));sock.addEventListener('close',e=>notify('ws-close',u,{status:e.code,message:e.reason.slice(0,250)}));return sock;
 }});}
 if(window.EventSource){const Native=window.EventSource;window.EventSource=new Proxy(Native,{construct(T,args){args[0]=route(args[0]);return Reflect.construct(T,args);}});}
-for(const name of ['Worker','SharedWorker']){if(!window[name])continue;const Native=window[name];window[name]=new Proxy(Native,{construct(T,args){args[0]=route(args[0]);return Reflect.construct(T,args);}});}
+for(const name of ['Worker','SharedWorker']){if(!window[name])continue;const Native=window[name];window[name]=new Proxy(Native,{construct(T,args){args[0]=route(args[0]);if(args[1]?.type==='module'){const u=new URL(args[0],globalThis.location.href);if(['http:','https:'].includes(u.protocol)){u.searchParams.set('__sp_worker_module','1');args[0]=u.href;}}return Reflect.construct(T,args);}});}
 const beacon=navigator.sendBeacon?.bind(navigator);if(beacon)navigator.sendBeacon=(u,b)=>beacon(route(u),b);
 const winOpen=window.open.bind(window);window.open=(u,...rest)=>winOpen(u?route(u):u,...rest);
-const urlAttrs=new Set(['src','href','action','poster','data-src','data-href','formaction','background']);
+const urlAttrs=new Set(['src','href','action','poster','formaction','background']);
 const attr=Element.prototype.setAttribute,removeAttr=Element.prototype.removeAttribute;
 // Expose the gateway URL, not SitePort's transport path, to Croxy's own DOM
 // virtualization. Otherwise it tries to proxy the local management origin.
@@ -231,7 +399,36 @@ if(cfg.croxyTransport==='minimal-v1'){
  Element.prototype.getAttribute=function(k){const v=getAttribute.call(this,k);if(v!==null&&String(k).toLowerCase()==='nonce'&&typeof this.nonce==='string')return this.nonce;return v!==null&&!v.startsWith('#')&&urlAttrs.has(String(k).toLowerCase())?(unroute(v)||v):v;};
 }
 // Dynamic CSS and responsive image properties bypass setAttribute/src hooks.
-const cssTransport=value=>typeof value!=='string'?value:value.replace(/url\(\s*(['"]?)(.*?)\1\s*\)/gi,(all,q,u)=>'url('+q+route(u)+q+')');
+// Route only CSS URL tokens. Quoted content and comments are application data.
+const cssTransport=value=>{
+ if(typeof value!=='string'||!/(?:url\(|@import\b)/i.test(value))return value;
+ const text=value,n=text.length,edits=[];let i=0;
+ const comment=j=>{const end=text.indexOf('*/',j+2);return end<0?n:end+2;};
+ const space=start=>{let j=start;while(j<n){if(/\s/.test(text[j]))j++;else if(text.startsWith('/*',j))j=comment(j);else break;}return j;};
+ const quoted=start=>{const q=text[start];let j=start+1;while(j<n){if(text[j]==='\\')j+=2;else if(text[j]===q)return j+1;else if(/[\n\r\f]/.test(text[j]))return null;else j++;}return null;};
+ const decode=raw=>raw.replace(/\\([0-9a-f]{1,6})(?:\r\n|[ \t\r\n\f])?|\\(\r\n|[\n\r\f])|\\([^\n\r\f])/gi,(all,hex,newline,char)=>{if(hex){const p=parseInt(hex,16);return p>0&&p<=0x10ffff&&!(p>=0xd800&&p<=0xdfff)?String.fromCodePoint(p):'\ufffd';}return newline!==undefined?'':char;});
+ const change=(a,b,raw)=>{const decoded=decode(raw);if(!decoded)return;const mapped=route(decoded);if(mapped!==decoded)edits.push([a,b,(text[a]==='\"'||text[a]==="'"||/[\s'"()\\]/.test(mapped))?JSON.stringify(mapped):mapped]);};
+ while(i<n){
+  if(text.startsWith('/*',i)){i=comment(i);continue;}
+  if(text[i]==='"'||text[i]==="'"){i=quoted(i)??n;continue;}
+  if(text.slice(i,i+7).toLowerCase()==='@import'&&(i+7===n||!/[\w-]/.test(text[i+7]))){
+   const a=space(i+7);if(a<n&&(text[a]==='"'||text[a]==="'")){const end=quoted(a);if(end!==null){change(a,end,text.slice(a+1,end-1));i=end;continue;}}
+  }
+  if(text.slice(i,i+4).toLowerCase()==='url('&&(i===0||!/[\w\\-]/.test(text[i-1]))){
+   const a=space(i+4);
+   if(a<n&&(text[a]==='"'||text[a]==="'")){
+    const end=quoted(a),close=end===null?n:space(end);
+    if(close<n&&text[close]===')'){change(a,end,text.slice(a+1,end-1));i=close+1;continue;}
+   }else{
+    let end=a;while(end<n&&text[end]!==')'){end+=text[end]==='\\'?2:1;}
+    if(end<n){let b=end;while(b>a&&/\s/.test(text[b-1]))b--;const raw=text.slice(a,b);
+     if(!/(?<!\\)[\s'"(]/.test(raw))change(a,b,raw);i=end+1;continue;}
+   }
+  }
+  i++;
+ }
+ let output=text;for(let j=edits.length-1;j>=0;j--){const [a,b,mapped]=edits[j];output=output.slice(0,a)+mapped+output.slice(b);}return output;
+};
 // FontFace loads source URLs without Element/CSSStyleDeclaration setters.
 if(window.FontFace){const NativeFontFace=window.FontFace;window.FontFace=new Proxy(NativeFontFace,{construct(target,args,newTarget){const [family,source,...rest]=args;return Reflect.construct(target,[family,typeof source==='string'?cssTransport(source):source,...rest],newTarget);}});}
 const srcsetTransport=value=>{
@@ -292,7 +489,32 @@ const inheritedWindows=new WeakSet();
 function inheritTransport(w){try{
  if(!w||w===window||inheritedWindows.has(w)||!['about:blank','about:srcdoc'].includes(w.location.href)||w.__UP_CONFIG__)return;
  inheritedWindows.add(w);const fetch=w.fetch.bind(w),Request=w.Request,Headers=w.Headers;
- w.fetch=function(input,init){const raw=typeof input==='string'||input instanceof URL?String(input):input.url,mapped=route(raw),headers=new Headers(init?.headers||(input instanceof Request?input.headers:undefined));headers.set('X-Up-Origin',new URL(page).origin);const source=input instanceof Request?new Request(mapped,input):mapped;return fetch(source,{...init,headers});};
+ // A borrowed about:blank History method can be bound to the parent History
+ // (YouTube and other SDKs do this). Route that call through the parent's
+ // boundary instead of letting its path update trigger a document reload.
+ for(const name of ['pushState','replaceState']){
+  const d=Object.getOwnPropertyDescriptor(w.History.prototype,name),native=d?.value;if(!native)continue;
+  Object.defineProperty(w.History.prototype,name,{...d,value:function(state,title,url){
+   if(this===history)return Reflect.apply(History.prototype[name],this,arguments);
+   if(this!==w.history)return Reflect.apply(native,this,arguments);
+   return Reflect.apply(native,this,[state,title,url==null?url:route(url)]);
+  }});
+ }
+
+ w.fetch=function(input,init){const raw=typeof input==='string'||input instanceof URL?String(input):input.url,mapped=route(raw),headers=new Headers(init?.headers||(input instanceof Request?input.headers:undefined));
+  if(unroute(mapped)){
+   if(headers.has('Authorization')){headers.set('X-Up-Authorization',headers.get('Authorization'));headers.delete('Authorization');}
+   headers.set('X-Up-Origin',new URL(page).origin);
+  }
+  const source=input instanceof Request?new Request(mapped,input):mapped;return fetch(source,{...init,headers}).then(r=>siteportResponse(r,unroute));
+ };
+ if(w.XMLHttpRequest){
+  const proto=w.XMLHttpRequest.prototype,open=proto.open,set=proto.setRequestHeader,send=proto.send;
+  siteportXHRURL(proto,unroute);
+  proto.open=function(method,url,...rest){this.__upInheritedURL=route(url);return open.call(this,method,this.__upInheritedURL,...rest);};
+  proto.setRequestHeader=function(k,v){return set.call(this,String(k).toLowerCase()==='authorization'&&unroute(this.__upInheritedURL)?'X-Up-Authorization':k,v);};
+  proto.send=function(body){if(unroute(this.__upInheritedURL))set.call(this,'X-Up-Origin',new URL(page).origin);return send.call(this,body);};
+ }
  for(const key of ['write','writeln']){const native=w.document[key].bind(w.document);w.document[key]=(...parts)=>native(htmlTransport(parts.join('')));}
 }catch{}}
 for(const key of ['contentWindow','contentDocument']){
@@ -326,9 +548,12 @@ const frameObserver=new MutationObserver(records=>{
 });
 frameObserver.observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['sandbox','csp','credentialless','allow','allowfullscreen']});
 document.querySelectorAll('iframe').forEach(relaxFrame);
+// SDKs discover their loader through currentScript/document.scripts on any
+// host. Return the original script URL, while the native setter/network keeps
+// the encoded transport. Do not alter SDK validation results or tokens.
 for(const [name,prop] of [['HTMLImageElement','src'],['HTMLScriptElement','src'],['HTMLLinkElement','href'],['HTMLIFrameElement','src'],['HTMLMediaElement','src'],['HTMLSourceElement','src'],['HTMLVideoElement','poster'],['HTMLAnchorElement','href'],['HTMLFormElement','action']]){
  const C=window[name],d=C&&Object.getOwnPropertyDescriptor(C.prototype,prop);if(!d?.set||!d.configurable)continue;
- Object.defineProperty(C.prototype,prop,{...d,...((cfg.croxyTransport==='minimal-v1'||(name==='HTMLScriptElement'&&(new URL(page).hostname.endsWith('.gdn.poki.com')||['yohoho.io','www.yohoho.io'].includes(new URL(page).hostname))))&&d.get?{get(){const v=d.get.call(this);return unroute(v)||v;}}:{}),set(v){return d.set.call(this,route(v));}});
+ Object.defineProperty(C.prototype,prop,{...d,...((cfg.croxyTransport==='minimal-v1'||name==='HTMLScriptElement')&&d.get?{get(){const v=d.get.call(this);return unroute(v)||v;}}:{}),set(v){return d.set.call(this,route(v));}});
 }
 document.addEventListener('click',e=>{const a=e.target?.closest?.('a[href]');if(!a)return;const h=a.getAttribute('href');if(h&&h[0]!=='#')attr.call(a,'href',route(h));if(a.target==='_top'||a.target==='_parent')a.target='_self';},true);
 // Basic Google search uses a normal full-page GET. Avoid dependence on the
@@ -353,8 +578,40 @@ document.addEventListener('keydown',e=>{
  }
 },true);
 document.addEventListener('submit',e=>{if(plainGoogleSearch(e.target)){e.preventDefault();e.stopImmediatePropagation();}},true);
-document.addEventListener('submit',e=>{const f=e.target;if(f?.action)attr.call(f,'action',route(f.getAttribute('action')||page));},true);
-for(const name of ['pushState','replaceState']){const original=history[name].bind(history);history[name]=function(s,t,u){const mapped=u==null?u:route(u);const r=original(s,t,mapped);page=unroute(location.href)||page;announce();return r;};}
+// Pre1's form boundary: cover the actual native navigation, not an app's
+// payload. Submitter overrides belong to the button, not the form action.
+function prepareFormNavigation(form,submitter){
+ if(!(form instanceof HTMLFormElement))return null;
+ const overridden=submitter?.hasAttribute?.('formaction'),node=overridden?submitter:form,key=overridden?'formaction':'action';
+ const method=String(submitter?.hasAttribute?.('formmethod')?submitter.formMethod:form.method).toLowerCase();
+ if(method==='dialog')return null;
+ const raw=node.getAttribute(key)||page;
+ let destination=unroute(route(raw))||raw;
+ try{const u=new URL(destination,page);if(!['http:','https:'].includes(u.protocol))return null;
+  // Native GET replaces the action query. It must not survive hidden inside
+  // our full-URL token; POST retains it and native body serialization.
+  if(method==='get')u.search='';destination=u.href;
+ }catch{return null;}
+ attr.call(node,key,route(destination));
+ return {node,key,target:submitter?.hasAttribute?.('formtarget')?submitter.formTarget:form.target};
+}
+document.addEventListener('submit',e=>{if(cfg.croxyBridge){const f=e.target;if(f?.action)attr.call(f,'action',route(f.getAttribute('action')||page));}else prepareFormNavigation(e.target,e.submitter);},true);
+if(!cfg.croxyBridge){
+ const nativeFormSubmit=HTMLFormElement.prototype.submit;
+ HTMLFormElement.prototype.submit=function(){prepareFormNavigation(this,null);return nativeFormSubmit.call(this);};
+ // requestSubmit intentionally stays native: validation, submitter checks,
+ // submit event and preventDefault must run before native serialization.
+}
+// Patch the native entry point, not only one History instance. Frameworks
+// commonly cache/call History.prototype methods; those must stay same-document.
+for(const name of ['pushState','replaceState']){
+ const d=Object.getOwnPropertyDescriptor(History.prototype,name),original=d?.value;if(!original)continue;
+ Object.defineProperty(History.prototype,name,{...d,value:function(state,title,url){
+  if(this!==history)return Reflect.apply(original,this,arguments);
+  const mapped=url==null?url:route(url);const result=Reflect.apply(original,this,[state,title,mapped]);
+  page=unroute(location.href)||page;announce();return result;
+ }});
+}
 window.addEventListener('popstate',()=>{page=unroute(location.href)||page;announce();});
 function announce(){try{parent.postMessage({type:'siteport:page',url:page,title:document.title},origin);}catch{}}
 // Basic localStorage/sessionStorage key namespacing is NOT a security boundary.
@@ -388,18 +645,24 @@ try{if(navigator.serviceWorker){
   Object.defineProperty(container,'__cpOriginalRegister',{configurable:true,value:container.register});
  }
 }}catch{}
-// Keep Croxy's root-relative Location assignments inside the proxy.
-if(cfg.croxyBridge&&window.navigation)window.navigation.addEventListener('navigate',e=>{
- if(!e.cancelable)return;const u=SPB64.url(e.destination.url);if(!['http:','https:'].includes(u.protocol))return;
+// Catch real browser navigations that bypass fetch/DOM URL setters (e.g.
+// location.href assigned by a search SDK). Do not turn a POST into a GET.
+// This supplements URL hooks; it does not modify the application's data.
+if(window.navigation)window.navigation.addEventListener('navigate',e=>{
+ if(!e.cancelable||e.destination.sameDocument||e.formData||e.downloadRequest)return;const u=SPB64.url(e.destination.url);if(!['http:','https:'].includes(u.protocol))return;
  if(u.origin===origin&&(u.pathname.startsWith(scope+'/p/')||u.pathname.startsWith(scope+'/__up/')||new RegExp('^/[A-Za-z0-9_-]+/bg/'+cfg.session+'$').test(u.pathname)))return;
- const mapped=route(u.href);if(mapped!==u.href){e.preventDefault();location.assign(mapped);}
+ const mapped=route(u.href);if(mapped!==u.href){const replace=e.navigationType==='replace';e.preventDefault();if(replace)location.replace(mapped);else location.assign(mapped);}
 });
 // Count explicit navigations of the displayed page, not nested advertising frames.
 let primaryFrame=false;try{primaryFrame=parent!==window&&parent.document.getElementById('page')?.contentWindow===window;}catch{}
 const userNavigation=value=>{const target=unroute(route(value))||new URL(value,page).href,bytes=new TextEncoder().encode(target);return origin+'/'+btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')+'/bg/'+cfg.session;};
 if(primaryFrame){
  document.addEventListener('click',e=>{const a=e.target?.closest?.('a[href]');if(!e.isTrusted||e.defaultPrevented||!a||a.hasAttribute('download'))return;const h=a.getAttribute('href');if(!h||h.startsWith('#')||!['','_self','_top','_parent'].includes(a.target))return;try{const u=new URL(h,location.href);if(!['http:','https:'].includes(u.protocol)||(u.pathname.startsWith(scope+'/__up/navigate/')||u.pathname.endsWith('/bg/'+cfg.session)))return;attr.call(a,'href',userNavigation(u.href));}catch{}},false);
- document.addEventListener('submit',e=>{if(!e.isTrusted||e.defaultPrevented)return;const f=e.target;if(!f?.action||!['','_self','_top','_parent'].includes(f.target))return;try{if(!new URL(f.action).pathname.startsWith(scope+'/__up/navigate/')&&!new URL(f.action).pathname.endsWith('/bg/'+cfg.session))attr.call(f,'action',userNavigation(f.action));}catch{}},false);
+ document.addEventListener('submit',e=>{if(!e.isTrusted||e.defaultPrevented)return;const f=e.target;
+ const selected=cfg.croxyBridge?{node:f,key:'action',target:f?.target}:prepareFormNavigation(f,e.submitter);
+ if(!selected||!['','_self','_top','_parent'].includes(selected.target))return;
+ try{const action=selected.node.getAttribute(selected.key),u=new URL(action,location.href);if(!u.pathname.startsWith(scope+'/__up/navigate/')&&!u.pathname.endsWith('/bg/'+cfg.session))attr.call(selected.node,selected.key,userNavigation(action));}catch{}
+},false);
 }
 
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',announce,{once:true});else announce();

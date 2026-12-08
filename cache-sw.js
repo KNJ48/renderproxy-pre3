@@ -8,7 +8,14 @@ var SPB64=(()=>{
   const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/([A-Za-z0-9_-]+)\/cA\/([A-Za-z0-9_-]{20,80})(\/.*)?$/);if(!m)return raw;
   const o=new URL(dec(m[1]));if(!['http:','https:'].includes(o.protocol)||o.pathname!=='/'||o.search||o.hash||o.username||o.password)return raw;
   let path,query;
-  if((m[3]||'').startsWith('/dQ/')){
+  if((m[3]||'').startsWith('/mD/')){
+   const parts=m[3].slice(4).split('/'),directory=new URL(dec(parts.shift()));
+   if(directory.origin!==o.origin||directory.search||directory.hash||directory.username||directory.password||!directory.pathname.endsWith('/'))return raw;
+   let t;if(parts.length===1&&parts[0]==='')t=directory;
+   else if(parts.length===2&&parts[0]==='dQ')t=new URL(dec(parts[1]));else return raw;
+   if(t.origin!==directory.origin||!t.pathname.startsWith(directory.pathname)||t.username||t.password)return raw;
+   path=t.pathname;query=t.search.slice(1);if(u.search)query+=(query?'&':'')+u.search.slice(1);
+  }else if((m[3]||'').startsWith('/dQ/')){
    const parts=m[3].slice(4).split('/');let t=new URL(dec(parts.shift()));if(t.origin!==o.origin||t.username||t.password)return raw;
    if(parts.some(Boolean))t=new URL(parts.join('/'),t);if(t.origin!==o.origin)return raw;
    path=t.pathname;query=t.search.slice(1);if(u.search)query+=(query?'&':'')+u.search.slice(1);
@@ -19,20 +26,37 @@ var SPB64=(()=>{
   u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
   u.pathname='/s/'+m[2]+'/p/'+o.protocol.slice(0,-1)+'/'+o.host+path;u.search=query?'?'+query:'';return u.href;
  }catch{return String(value);}};
+ const directoryContains=(target,directory)=>{try{
+  const t=new URL(target),d=new URL(directory);if(t.origin!==d.origin||d.search||d.hash||!d.pathname.endsWith('/')||t.username||t.password)return false;
+  const paths=[t.pathname,d.pathname].map(raw=>{let v=raw;for(let i=0;i<5;i++){const n=decodeURIComponent(v);if(n===v)return v;v=n;}throw Error('nested encoding');});
+  if(paths.some(v=>v.includes('\\')||v.includes('//')||v.split('/').some(x=>x==='.'||x==='..')))return false;
+  return paths[0].startsWith(paths[1]);
+ }catch{return false;}};
  const pack=value=>{try{
   const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);if(!m)return raw;
   const o=m[2]+'://'+m[3],path=m[4]||'/',target=o+path+u.search;
   u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
-  u.pathname='/'+enc(o)+'/cA/'+m[1]+'/dQ/'+full(target)+(path.endsWith('/')?'/':'');u.search='';return raw.startsWith('/')?u.pathname+u.hash:u.href;
+  const directory=new URL('./',target).href;
+  u.pathname='/'+enc(o)+'/cA/'+m[1]+'/'+(directoryContains(target,directory)?'mD/'+enc(directory)+'/dQ/'+full(target):'dQ/'+full(target)+(path.endsWith('/')?'/':''));u.search='';return raw.startsWith('/')?u.pathname+u.hash:u.href;
  }catch{return String(value);}};
- return {enc,full,dec,pack,unpack,url:value=>new URL(unpack(value),globalThis.location.href)};
+ const moduleURL=(value,directoryOnly=false)=>{try{
+  const raw=String(value),u=new URL(unpack(raw),globalThis.location.href),m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);if(!m)return raw;
+  const t=new URL(m[2]+'://'+m[3]+(m[4]||'/')+u.search),directory=new URL('./',t);
+  if(!directoryContains(t.href,directory.href))return pack(u.href);
+  const prefix='/'+enc(t.origin)+'/cA/'+m[1]+'/mD/'+enc(directory.href)+'/';
+  return u.origin+prefix+(directoryOnly?'':'dQ/'+full(t.href))+u.hash;
+ }catch{return String(value);}};
+ return {enc,full,dec,pack,unpack,moduleURL,url:value=>new URL(unpack(value),globalThis.location.href)};
 })();
 'use strict';
 // MineFun public, content-hashed assets only. Not an offline page or API cache.
-const NAME='siteport-minefun-assets-v4',MAX_BYTES=128*1024*1024,MAX_ITEM=8*1024*1024,MAX_ITEMS=4096;
+// v5 invalidates transformed module bodies produced before canonical import routing.
+const NAME='siteport-minefun-assets-v5',MAX_BYTES=128*1024*1024,MAX_ITEM=8*1024*1024,MAX_ITEMS=4096;
 let writes=Promise.resolve(),metadataPromise=null;
 let cacheHits=0;
 function asset(request){
+ // Worker entry scripts need a context-specific bridge, never a stale page-script cache hit.
+ if(['worker','sharedworker'].includes(request.destination))return null;
  const u=SPB64.url(request.url);
  if(u.origin!==self.location.origin||request.method!=='GET'||request.headers.has('Range')||request.headers.has('Authorization')||request.headers.has('X-Up-Authorization'))return null;
  const m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/https\/(minefun\.io|cdn\.minefun\.io)(\/[^?#]+)$/);

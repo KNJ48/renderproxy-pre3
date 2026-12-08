@@ -31,9 +31,17 @@ def client_ip(peer,forwarded='',trust=False):
     except ValueError:return 'unknown'
 
 
+def limits_enabled(environ):
+    """Public deployments stay limited; only explicitly launched previews opt out."""
+    truthy=('1','true','yes','on')
+    if str(environ.get('RENDER','')).lower() in truthy:
+        return True
+    return str(environ.get('SITEPORT_DISABLE_LIMITS','')).lower() not in truthy
+
+
 class Limiter:
-    def __init__(self,clock=time.monotonic,page_limit=PAGE_LIMIT,byte_limit=BYTE_LIMIT):
-        self.clock=clock;self.page_limit=page_limit;self.byte_limit=byte_limit
+    def __init__(self,clock=time.monotonic,page_limit=PAGE_LIMIT,byte_limit=BYTE_LIMIT,enabled=True):
+        self.clock=clock;self.page_limit=page_limit;self.byte_limit=byte_limit;self.enabled=bool(enabled)
         self.lock=threading.RLock();self.clients={}
     def _state(self,key):
         now=self.clock()
@@ -51,21 +59,21 @@ class Limiter:
     def check(self,key):
         with self.lock:
             now,state=self._state(key)
-            if state['blocked']>now:raise RateLimited('bandwidth',state['blocked']-now)
+            if self.enabled and state['blocked']>now:raise RateLimited('bandwidth',state['blocked']-now)
     def check_page(self,key):
         with self.lock:
             now,state=self._state(key);self.check(key)
-            if len(state['pages'])>=self.page_limit:raise RateLimited('navigation',state['pages'][0]+WINDOW-now)
+            if self.enabled and len(state['pages'])>=self.page_limit:raise RateLimited('navigation',state['pages'][0]+WINDOW-now)
     def page(self,key):
         with self.lock:
             now,state=self._state(key);self.check(key)
-            if len(state['pages'])>=self.page_limit:raise RateLimited('navigation',state['pages'][0]+WINDOW-now)
+            if self.enabled and len(state['pages'])>=self.page_limit:raise RateLimited('navigation',state['pages'][0]+WINDOW-now)
             state['pages'].append(now)
     def reserve(self,key,n):
         n=max(0,int(n))
         with self.lock:
             now,state=self._state(key);self.check(key)
-            if state['total']+n>self.byte_limit:
+            if self.enabled and state['total']+n>self.byte_limit:
                 # A response is atomic: refuse rather than truncate a JS/model body.
                 # Wait until enough old reservations expire, or 60s if one item is too big.
                 remaining=state['total'];until=now+WINDOW
@@ -81,11 +89,11 @@ class Limiter:
                     old,size=state['bytes'].pop();state['bytes'].append((old,size+n))
                 else:state['bytes'].append((stamp,n))
                 state['total']+=n
-            if state['total']>=self.byte_limit:
+            if self.enabled and state['total']>=self.byte_limit:
                 state['blocked']=state['bytes'][0][0]+WINDOW
     def snapshot(self,key):
         with self.lock:
             now,state=self._state(key)
-            return {'window_seconds':60,'page_limit':self.page_limit,'pages':len(state['pages']),
+            return {'enabled':self.enabled,'window_seconds':60,'page_limit':self.page_limit,'pages':len(state['pages']),
                     'byte_limit':self.byte_limit,'bytes':state['total'],
-                    'retry_after':max(0,int(state['blocked']-now)+1) if state['blocked']>now else 0}
+                    'retry_after':max(0,int(state['blocked']-now)+1) if self.enabled and state['blocked']>now else 0}

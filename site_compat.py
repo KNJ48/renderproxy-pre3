@@ -1,0 +1,19 @@
+"""Small, explicit site compatibility policy; ordinary transport stays generic.
+No access-control checks, challenge results or application data are modified.
+"""
+from urllib.parse import urlsplit
+
+# These applications derive their router or locale from window.location.
+# Give their module globals the existing logical URL/document facade. Keeping
+# this opt-in avoids changing native Document semantics for unrelated sites.
+LOGICAL_WINDOW_MODULE_HOSTS=frozenset({'speed.cloudflare.com','www.nicovideo.jp','nicovideo.jp','developer.mozilla.org'})
+
+def logical_window_modules(url):
+    p=urlsplit(url);host=(p.hostname or '').lower()
+    return host in LOGICAL_WINDOW_MODULE_HOSTS or (host=='resource.video.nimg.jp' and p.path.startswith('/web/scripts/nvpc_next/'))
+
+# The same narrow URL-read adapter is enabled only for validated SPA families.
+# It changes neither arbitrary Window members nor application data strings.
+URL_IDENTITY_HOSTS=frozenset({'www.twitch.tv','twitch.tv','assets.twitch.tv','www.openstreetmap.org','openstreetmap.org'})
+def url_identity_scripts(url):
+    return (urlsplit(url).hostname or '').lower() in URL_IDENTITY_HOSTS

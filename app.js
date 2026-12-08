@@ -8,7 +8,14 @@ var SPB64=(()=>{
   const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/([A-Za-z0-9_-]+)\/cA\/([A-Za-z0-9_-]{20,80})(\/.*)?$/);if(!m)return raw;
   const o=new URL(dec(m[1]));if(!['http:','https:'].includes(o.protocol)||o.pathname!=='/'||o.search||o.hash||o.username||o.password)return raw;
   let path,query;
-  if((m[3]||'').startsWith('/dQ/')){
+  if((m[3]||'').startsWith('/mD/')){
+   const parts=m[3].slice(4).split('/'),directory=new URL(dec(parts.shift()));
+   if(directory.origin!==o.origin||directory.search||directory.hash||directory.username||directory.password||!directory.pathname.endsWith('/'))return raw;
+   let t;if(parts.length===1&&parts[0]==='')t=directory;
+   else if(parts.length===2&&parts[0]==='dQ')t=new URL(dec(parts[1]));else return raw;
+   if(t.origin!==directory.origin||!t.pathname.startsWith(directory.pathname)||t.username||t.password)return raw;
+   path=t.pathname;query=t.search.slice(1);if(u.search)query+=(query?'&':'')+u.search.slice(1);
+  }else if((m[3]||'').startsWith('/dQ/')){
    const parts=m[3].slice(4).split('/');let t=new URL(dec(parts.shift()));if(t.origin!==o.origin||t.username||t.password)return raw;
    if(parts.some(Boolean))t=new URL(parts.join('/'),t);if(t.origin!==o.origin)return raw;
    path=t.pathname;query=t.search.slice(1);if(u.search)query+=(query?'&':'')+u.search.slice(1);
@@ -19,13 +26,27 @@ var SPB64=(()=>{
   u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
   u.pathname='/s/'+m[2]+'/p/'+o.protocol.slice(0,-1)+'/'+o.host+path;u.search=query?'?'+query:'';return u.href;
  }catch{return String(value);}};
+ const directoryContains=(target,directory)=>{try{
+  const t=new URL(target),d=new URL(directory);if(t.origin!==d.origin||d.search||d.hash||!d.pathname.endsWith('/')||t.username||t.password)return false;
+  const paths=[t.pathname,d.pathname].map(raw=>{let v=raw;for(let i=0;i<5;i++){const n=decodeURIComponent(v);if(n===v)return v;v=n;}throw Error('nested encoding');});
+  if(paths.some(v=>v.includes('\\')||v.includes('//')||v.split('/').some(x=>x==='.'||x==='..')))return false;
+  return paths[0].startsWith(paths[1]);
+ }catch{return false;}};
  const pack=value=>{try{
   const raw=String(value),u=new URL(raw,globalThis.location.href),m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);if(!m)return raw;
   const o=m[2]+'://'+m[3],path=m[4]||'/',target=o+path+u.search;
   u.protocol=['ws:','wss:'].includes(u.protocol)?(wireOrigin.protocol==='https:'?'wss:':'ws:'):wireOrigin.protocol;u.host=wireOrigin.host;
-  u.pathname='/'+enc(o)+'/cA/'+m[1]+'/dQ/'+full(target)+(path.endsWith('/')?'/':'');u.search='';return raw.startsWith('/')?u.pathname+u.hash:u.href;
+  const directory=new URL('./',target).href;
+  u.pathname='/'+enc(o)+'/cA/'+m[1]+'/'+(directoryContains(target,directory)?'mD/'+enc(directory)+'/dQ/'+full(target):'dQ/'+full(target)+(path.endsWith('/')?'/':''));u.search='';return raw.startsWith('/')?u.pathname+u.hash:u.href;
  }catch{return String(value);}};
- return {enc,full,dec,pack,unpack,url:value=>new URL(unpack(value),globalThis.location.href)};
+ const moduleURL=(value,directoryOnly=false)=>{try{
+  const raw=String(value),u=new URL(unpack(raw),globalThis.location.href),m=u.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,80})\/p\/(https?)\/([^/]+)(\/.*)?$/);if(!m)return raw;
+  const t=new URL(m[2]+'://'+m[3]+(m[4]||'/')+u.search),directory=new URL('./',t);
+  if(!directoryContains(t.href,directory.href))return pack(u.href);
+  const prefix='/'+enc(t.origin)+'/cA/'+m[1]+'/mD/'+enc(directory.href)+'/';
+  return u.origin+prefix+(directoryOnly?'':'dQ/'+full(t.href))+u.hash;
+ }catch{return String(value);}};
+ return {enc,full,dec,pack,unpack,moduleURL,url:value=>new URL(unpack(value),globalThis.location.href)};
 })();
 (()=>{
 'use strict';
@@ -33,6 +54,11 @@ const $=id=>document.getElementById(id),sid=window.__SITEPORT_SESSION__,scope='/
 const managementFetch=window.fetch.bind(window);
 let current='',polling=false,cursor=0,epoch='',stats=null,serverStats=null,meterInfo=null,siteStats=null,sessionMeterGroups={},toastTimer,localSequence=0;
 let cacheReady=Promise.resolve(),cacheBusy=false;
+let pollTimer=null;
+function logsVisible(){return !document.hidden&&!document.documentElement.classList.contains('direct-view')&&!document.body.classList.contains('game-full')&&!$('logs').hidden;}
+function pollDelay(){if(document.hidden)return 60000;if(document.documentElement.classList.contains('direct-view')||document.body.classList.contains('game-full'))return 20000;return logsVisible()?2000:8000;}
+function queuePoll(delay=pollDelay()){clearTimeout(pollTimer);pollTimer=setTimeout(()=>poll(),delay);}
+
 function cacheMessage(type){return new Promise((resolve,reject)=>{const worker=navigator.serviceWorker?.controller;if(!worker)return reject(Error('未接続'));const channel=new MessageChannel(),timer=setTimeout(()=>reject(Error('応答なし')),8000);channel.port1.onmessage=e=>{clearTimeout(timer);resolve(e.data);};worker.postMessage({type},[channel.port2]);});}
 async function cacheInfo(){if(cacheBusy||!navigator.serviceWorker?.controller)return;cacheBusy=true;try{const d=await cacheMessage('siteport-cache-info');$('cacheStatus').textContent='PC保存：'+d.items+' 素材 / '+size(d.bytes)+'（上限128 MB）';}catch{}finally{cacheBusy=false;}}
 if(window.isSecureContext&&'serviceWorker' in navigator){
@@ -45,7 +71,7 @@ if(window.isSecureContext&&'serviceWorker' in navigator){
  }catch(e){$('cacheStatus').textContent='PC保存：利用不可（通常キャッシュで動作）';}})();
 }else $('cacheStatus').textContent='PC保存：HTTPS・通常ブラウザで有効';
 $('cacheClear').onclick=async()=>{try{await cacheMessage('siteport-cache-clear');await cacheInfo();toast('PCに保存したMineFun素材を削除しました。次回は再取得します');}catch{toast('PCキャッシュに接続できません。HTTPSの通常ブラウザで開いてください');}};
-setInterval(cacheInfo,10000);
+setInterval(()=>{if(logsVisible())cacheInfo();},10000);
 let economy=true;
 $('economy').onclick=async()=>{const b=$('economy');b.disabled=true;try{const r=await fetch(scope+'/__up/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({economy:!economy})});if(!r.ok)throw Error('HTTP '+r.status);economy=(await r.json()).economy;b.textContent='節約 '+(economy?'ON':'OFF');toast('MineFunの動画・大きなBGM省略を'+(economy?'有効':'無効')+'にしました。ページを再読込してください');}catch(e){toast('設定できませんでした：'+e.message);}finally{b.disabled=false;}};
 const records=new Map(),suppressed=new Set();
@@ -72,8 +98,18 @@ document.addEventListener('keydown',fullEscape);
 $('page').addEventListener('load',()=>{try{$('page').contentDocument?.addEventListener('keydown',fullEscape);}catch{}});
 function navigationURL(value){const bytes=new TextEncoder().encode(value);return '/'+btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')+'/bg/'+sid;}
 async function open(value){let u;try{value=value.trim();if(!/^https?:\/\//i.test(value))value='https://'+value;u=new URL(value);if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw 0;}catch{toast('HTTP/HTTPSのURLを入力してください');return;}
+ const standalone=$('displayMode').value==='standalone'||($('displayMode').value==='auto'&&u.hostname==='excalidraw.com');
+ // Reserve the tab during the click, before asynchronous metering can lose user activation.
+ const tab=standalone?window.open('about:blank','_blank'):null;
+ if(standalone&&!tab){toast('ポップアップがブロックされました。「単独タブ」を許可するか画面内表示を選んでください');return;}
+ if(tab)try{tab.opener=null;}catch{}
  await cacheReady;
- const sequence=await prepareLoadMeter(u.href);if(sequence===null||sequence!==loadSequence)return;
+ const sequence=await prepareLoadMeter(u.href);if(sequence===null||sequence!==loadSequence){tab?.close();return;}
+ if(standalone){
+  tab.location.replace(navigationURL(u.href));current=u.href;$('url').value=current;$('standalone').disabled=false;
+  $('page').src='about:blank';$('page').hidden=true;$('home').hidden=false;
+  $('status').textContent='単独タブでプロキシ経由表示 · '+u.hostname;return;
+ }
  current=u.href;applyBrowserLedger(readBrowserLedger());renderSiteMeter();$('fullscreen').disabled=false;$('standalone').disabled=false;$('url').value=current;$('home').hidden=true;$('page').hidden=false;$('status').textContent='読み込み中 · '+current;
  if(innerWidth>760)$('logs').hidden=false;
  $('page').src=navigationURL(u.href);$('page').removeAttribute('srcdoc');delete $('page').dataset.reloadRestore;
@@ -119,8 +155,8 @@ window.addEventListener('message',e=>{
  try{const u=new URL(e.data.url);if(!['http:','https:'].includes(u.protocol))return;current=u.href;applyBrowserLedger(readBrowserLedger());renderSiteMeter();$('url').value=current;$('status').textContent=(e.data.title||'ページ応答あり')+' · '+u.hostname;}catch{}
 });
 let scheduled=false;
-function scheduleRender(){if(scheduled)return;scheduled=true;setTimeout(()=>{scheduled=false;render();},300);}
-function render(){const all=[...records.values()].sort((a,b)=>a._order-b._order),q=$('filter').value.toLowerCase();$('count').textContent=all.length;if($('logs').hidden)return;
+function scheduleRender(){if(!logsVisible()||scheduled)return;scheduled=true;setTimeout(()=>{scheduled=false;render();},300);}
+function render(){$('count').textContent=records.size;if(!logsVisible())return;const all=[...records.values()].sort((a,b)=>a._order-b._order),q=$('filter').value.toLowerCase();
  const list=all.filter(e=>JSON.stringify(e).toLowerCase().includes(q)).slice(-250).reverse(),frag=document.createDocumentFragment();
  if(!list.length){const d=document.createElement('div');d.className='empty';d.textContent=q?'一致するログがありません。':'ログ接続状況は上の表示で確認できます。サイトを開くと記録が始まります。';frag.append(d);}
  for(const e of list){const d=document.createElement('div');d.className='entry';const meta=document.createElement('div');meta.className='meta';const code=document.createElement('span');code.className=Number(e.status)>=400||String(e.kind).includes('error')?'code bad':'code';code.textContent=e.status??'—';const info=document.createElement('span');info.textContent=(e.kind||'event')+(e.ms!==undefined?' · '+e.ms+' ms':'')+(e.bytes!==undefined?' · '+size(e.bytes):'');meta.append(code,info);const u=document.createElement('div');u.className='url';u.textContent=e.url||'';d.append(meta,u);if(e.message){const m=document.createElement('div');m.className='error';m.textContent=String(e.message).slice(0,700);d.append(m);}if(String(e.kind).startsWith('http-trace-')){const details=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');summary.textContent='通信の詳細（伏せ字あり）';pre.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere';const {_order,...detail}=e;pre.textContent=JSON.stringify(detail,null,2);details.append(summary,pre);d.append(details);}frag.append(d);}
@@ -269,15 +305,15 @@ function meters(){renderSiteMeter();if(!stats)return;const h=stats.http,w=stats.
  $('egressDetail').textContent='サーバー→配信元 ＋ 利用者';
  $('measureDetails').textContent='HTTP：利用者→プロキシ '+size(h.client_rx)+' / プロキシ→利用者 '+size(h.client_tx)+' / 配信元→プロキシ '+size(h.upstream_rx)+' / プロキシ→配信元 '+size(h.upstream_tx)+'\nWebSocket：利用者→プロキシ '+size(w.client_rx)+' / プロキシ→利用者 '+size(w.client_tx)+' / 配信元→プロキシ '+size(w.upstream_rx)+' / プロキシ→配信元 '+size(w.upstream_tx)+'\nサーバー全体・外向き参考値：'+size(serverStats?.total?.outbound_reference)+'\nブラウザ記録開始（UTC）：'+stats.started_at+'\n保存先：'+meterStorageMode+'\n生サーバー集計ID（表示累計とは別）：'+(meterInfo?.group||'旧版/未取得')+' / サーバー：'+(meterInfo?.server||'旧版/未取得');
 }
-async function poll(){if(polling)return;polling=true;const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),6500);let more=false;
- const requestedSite=currentOrigin(),pollStart=performance.now();let responseStatus=null,responseServer=null;
+async function poll({full=false}={}){if(polling)return;clearTimeout(pollTimer);polling=true;const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),6500);let more=false;
+ const requestedSite=currentOrigin(),pollStart=performance.now(),includeEvents=full||logsVisible();let responseStatus=null,responseServer=null;
  try{
-  const r=await fetch(scope+'/__up/state?since='+cursor+(requestedSite?'&site64='+SPB64.enc(requestedSite):''),{cache:'no-store',signal:controller.signal});
+  const r=await fetch(scope+'/__up/state?since='+cursor+(includeEvents?'':'&events=0')+(requestedSite?'&site64='+SPB64.enc(requestedSite):''),{cache:'no-store',signal:controller.signal});
   responseStatus=r.status;responseServer=r.headers.get('X-SitePort-Server-ID');
   if(!r.ok)throw Error(r.status===410?'セッション切れ：プロキシのホームを再読み込みしてください':'ログAPI HTTP '+r.status);
-  const data=await r.json();if(data.limits){const l=data.limits;$('limitStatus').textContent='直近60秒：'+l.pages+'/'+l.page_limit+'回・'+size(l.bytes)+' / '+size(l.byte_limit)+(l.retry_after?'（停止中・あと約'+l.retry_after+'秒）':'');}if(!Array.isArray(data.events)||!data.stats)throw Error('ログAPIの応答形式が違います。Pythonバックエンドを確認してください');
-  if(epoch&&epoch!==data.server_id){cursor=0;records.clear();suppressed.clear();}epoch=data.server_id;
-  for(const e of data.events)add(e);cursor=data.cursor||cursor;meterInfo=data.meter_info||null;serverStats=data.server_stats;sessionMeterGroups=data.session_meter_groups||{};
+  const data=await r.json();if(data.limits){const l=data.limits;$('limitStatus').textContent=l.enabled===false?'制限なし（プレビュー） · 通信量は計測中':'直近60秒：'+l.pages+'/'+l.page_limit+'回・'+size(l.bytes)+' / '+size(l.byte_limit)+(l.retry_after?'（停止中・あと約'+l.retry_after+'秒）':'');}if(!Array.isArray(data.events)||!data.stats)throw Error('ログAPIの応答形式が違います。Pythonバックエンドを確認してください');
+  const restarted=!!epoch&&epoch!==data.server_id;if(restarted){cursor=0;records.clear();suppressed.clear();}epoch=data.server_id;
+  for(const e of data.events)add(e);if(!restarted&&data.events_included!==false)cursor=data.cursor??cursor;meterInfo=data.meter_info||null;serverStats=data.server_stats;sessionMeterGroups=data.session_meter_groups||{};
   await updateBrowserLedger(data);
   updateLoadMeter(data);
   recordMeterSample({result:'ok',http_status:r.status,request_ms:Math.round(performance.now()-pollStart),server:data.server_id,group:meterInfo?.group||null,
@@ -285,18 +321,51 @@ async function poll(){if(polling)return;polling=true;const controller=new AbortC
    server_uptime_s:meterInfo?.server_uptime_s??null,client_bytes:(data.client_stats||data.stats).total.client_total,display_bytes:stats.total.client_total,session_bytes:data.stats.total.client_total,server_bytes:serverStats?.total?.client_total??null,
    rolling_bytes:data.limits?.bytes??null,rolling_pages:data.limits?.pages??null,site_origin:data.site_meter?.origin||null,site_bytes:data.site_meter?.stats?.total?.client_total??null,
    session_meter_groups:sessionMeterGroups});
-  if(!$('economy').disabled){economy=data.settings?.economy??true;$('economy').textContent='節約 '+(economy?'ON':'OFF');}more=data.events.length>=300||(requestedSite!==currentOrigin());
+  if(!$('economy').disabled){economy=data.settings?.economy??true;$('economy').textContent='節約 '+(economy?'ON':'OFF');}more=logsVisible()&&(restarted||data.events.length>=300||requestedSite!==currentOrigin());
+  $('pollStatus').textContent='表示更新：'+(pollDelay()/1000)+'秒間隔 · '+(includeEvents?'ログ＋計器':'計器のみ（ログはサーバーで継続記録）');renderUpstreamLatency();
   health('記録中 · '+new Date().toLocaleTimeString());meters();render();
  }catch(e){recordMeterSample({result:'error',http_status:responseStatus,server:responseServer,request_ms:Math.round(performance.now()-pollStart),error:e.name==='AbortError'?'timeout':String(e.message).slice(0,200)});health('取得失敗 · '+(e.name==='AbortError'?'応答タイムアウト':e.message),true);}
- finally{clearTimeout(timeout);polling=false;if(more)setTimeout(poll,50);}
+ finally{clearTimeout(timeout);polling=false;queuePoll(more&&logsVisible()?50:pollDelay());}
 }
-const output=()=>JSON.stringify({note:'HTTP body and WebSocket frame bytes only. TLS/TCP/IP, HTTP/upgrade headers, app/log API traffic, and direct browser traffic are excluded. Displayed cumulative values are stored in this browser; raw server meters reset on restart. Missing/unobserved session traffic cannot be recovered. Not provider billing measurements.',stats_scope:'browser-localStorage',meter_persistence:meterPersistenceInfo(),meter_info:meterInfo,stats,server_stats:serverStats,site_meter:siteStats,meter_debug:meterDebug,session_meter_groups:sessionMeterGroups,events:[...records.values()].map(({_order,...e})=>e)},null,2);
+const latencyReport={browser_siteport:null,upstream:null,note:'HTTP RTT to SitePort and observed upstream-header waits are separate observations, not additive and not ICMP ping.'};
+const median=values=>{const a=[...values].sort((a,b)=>a-b),m=Math.floor(a.length/2);return a.length?(a.length%2?a[m]:(a[m-1]+a[m])/2):null;};
+function renderUpstreamLatency(){
+ const origin=currentOrigin(),samples=[...records.values()].filter(e=>{if(e.kind!=='proxy-http'||!Number.isFinite(e.timings_ms?.upstream_headers)||e.status<200||e.status>=400)return false;try{return new URL(e.url).origin===origin;}catch{return false;}}).sort((a,b)=>a._order-b._order).slice(-20);
+ if(!samples.length){latencyReport.upstream=null;$('upstreamLatencyStatus').textContent='配信元応答待ち：対象サイトの参考ログなし';return;}
+ const value=median(samples.map(e=>e.timings_ms.upstream_headers)),reused=samples.filter(e=>e.upstream_reused).length;
+ latencyReport.upstream={origin,header_wait_median_ms:value,samples:samples.length,connections_reused:reused,last_observed:samples.at(-1).time};
+ $('upstreamLatencyStatus').textContent='配信元の応答ヘッダー待ち：中央値 '+value.toFixed(1)+' ms\n直近 '+samples.length+'件 / 接続再利用 '+reused+'件\n最終記録：'+samples.at(-1).time+'\n接続確立や配信元の処理を含む参考値。回線だけの遅延ではありません。';
+}
+$('measureLatency').onclick=async()=>{
+ const button=$('measureLatency');if(button.disabled)return;button.disabled=true;const samples=[];latencyReport.browser_siteport=null;
+ try{
+  for(let i=0;i<5;i++){
+   $('latencyStatus').textContent='SitePortまで測定中 '+(i+1)+'/5（初回は集計から除外）';
+   const begin=performance.now(),r=await managementFetch(scope+'/__up/ping?probe='+Date.now()+'-'+i,{cache:'no-store',signal:AbortSignal.timeout(3500)});
+   await r.arrayBuffer();const elapsed=performance.now()-begin;
+   if(r.status!==204||r.headers.get('X-SitePort-Probe')!=='pong-v1')throw Error('計測用APIを確認できません（HTTP '+r.status+'）');
+   const timing=r.headers.get('Server-Timing')?.match(/siteport;dur=([\d.]+)/);
+   samples.push({rtt_ms:elapsed,server_processing_ms:timing?Number(timing[1]):null});
+  }
+  const measured=samples.slice(1),value=median(measured.map(e=>e.rtt_ms)),processing=measured.every(e=>e.server_processing_ms!==null)?median(measured.map(e=>e.server_processing_ms)):null;
+  latencyReport.browser_siteport={observed_at:new Date().toISOString(),rtt_median_ms:value,rtt_min_ms:Math.min(...measured.map(e=>e.rtt_ms)),server_processing_median_ms:processing,discarded_warmup:1,samples};
+  $('latencyStatus').textContent='ブラウザ⇄SitePort HTTP往復：中央値 '+value.toFixed(1)+' ms\n最小 '+Math.min(...measured.map(e=>e.rtt_ms)).toFixed(1)+' ms / 初回を除く4回\n同じ要求のSitePort処理：'+(processing===null?'不明':processing.toFixed(1)+' ms')+'\nプレビュー基盤の待ち時間も含みます。';
+  await poll({full:true});renderUpstreamLatency();
+ }catch(e){$('latencyStatus').textContent='測定できませんでした：'+(e.name==='TimeoutError'?'応答タイムアウト':e.message);}
+ finally{button.disabled=false;}
+};
+let exportRefresh={status:'not-requested'};
+async function refreshLogsForExport(){
+ try{const r=await managementFetch(scope+'/__up/logs',{cache:'no-store',signal:AbortSignal.timeout(6500)});if(!r.ok)throw Error('HTTP '+r.status);const entries=await r.json();if(!Array.isArray(entries))throw Error('応答形式');for(const e of entries)add(e);exportRefresh={status:'ok',at:new Date().toISOString(),server_events:entries.length};render();renderUpstreamLatency();}
+ catch(e){exportRefresh={status:'error',message:String(e.message)};toast('最新ログを取得できなかったため、保持済みログを保存します');}
+}
+const output=()=>JSON.stringify({note:'HTTP body and WebSocket frame bytes only. TLS/TCP/IP, HTTP/upgrade headers, app/log API traffic, and direct browser traffic are excluded. Displayed cumulative values are stored in this browser; raw server meters reset on restart. Missing/unobserved session traffic cannot be recovered. Not provider billing measurements.',stats_scope:'browser-localStorage',latency:latencyReport,export_refresh:exportRefresh,meter_persistence:meterPersistenceInfo(),meter_info:meterInfo,stats,server_stats:serverStats,site_meter:siteStats,meter_debug:meterDebug,session_meter_groups:sessionMeterGroups,events:[...records.values()].map(({_order,...e})=>e)},null,2);
 function textOutput(){
  const lines=['SitePort 読み込みログ・通信量','保存日時: '+new Date().toISOString(),'プロキシ: '+location.origin,'集計情報: '+JSON.stringify(meterInfo),'ブラウザ保存: '+JSON.stringify(meterPersistenceInfo()),
  '※ Cookie値・認証情報・会話本文は記録しません。ChatGPT入口のヘッダー詳細と入口エラーHTMLの伏せ字抜粋を含みます。共有前に確認してください。',
  '※ 累計表示はこのブラウザのlocalStorageに保存（利用不可時はタブ内メモリ）。制限・生のサーバー集計とは別です。TLS/TCP/IP等は除外。',
  '※ 表示中のフィルターに関係なく、現在保持しているログを保存します（最大2500件）。',
- 'ログ接続状況: '+$('loghealth').textContent,'','=== 通信量（このブラウザの保存累計） ===',stats?JSON.stringify(stats,null,2):'未取得',
+ 'ログ取得状態: '+JSON.stringify(exportRefresh),'遅延の切り分け: '+JSON.stringify(latencyReport),'ログ接続状況: '+$('loghealth').textContent,'','=== 通信量（このブラウザの保存累計） ===',stats?JSON.stringify(stats,null,2):'未取得',
  '','=== サーバー全体の通信量（参考） ===',serverStats?JSON.stringify(serverStats,null,2):'未取得',
  '','=== 今回の読み込み通信量（現在の表示開始からのHTTP/WSS） ===',siteStats?JSON.stringify(siteStats,null,2):'未取得/未選択',
  '','=== 計器デバッグ：異常記録 ===',...meterDebug.anomalies.map(row=>JSON.stringify(row)),
@@ -309,13 +378,18 @@ function textOutput(){
  }
  return lines.join('\r\n');
 }
-$('downloadTxt').onclick=()=>{
+$('downloadTxt').onclick=async()=>{await refreshLogsForExport();
  const u=URL.createObjectURL(new Blob(['\uFEFF',textOutput()],{type:'text/plain;charset=utf-8'})),a=document.createElement('a');
  a.href=u;a.download='siteport-log-traffic-'+Date.now()+'.txt';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000);
 };
-$('download').onclick=()=>{const u=URL.createObjectURL(new Blob([output()],{type:'application/json'})),a=document.createElement('a');a.href=u;a.download='siteport-log-traffic-'+Date.now()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),10000);};
-$('copy').onclick=async()=>{try{await navigator.clipboard.writeText(output());toast('ログと通信量をコピーしました');}catch{const t=document.createElement('textarea');t.value=output();t.style.cssText='position:fixed;left:10px;bottom:10px;width:90vw;height:25vh;z-index:999';document.body.append(t);t.select();try{if(document.execCommand('copy')){toast('コピーしました');t.remove();return;}}catch{}toast('コピーが制限されています。「JSON保存」を使うか、選択中のテキストをコピーしてください');t.addEventListener('blur',()=>t.remove(),{once:true});}};
+$('download').onclick=async()=>{await refreshLogsForExport();const u=URL.createObjectURL(new Blob([output()],{type:'application/json'})),a=document.createElement('a');a.href=u;a.download='siteport-log-traffic-'+Date.now()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),10000);};
+$('copy').onclick=async()=>{await refreshLogsForExport();try{await navigator.clipboard.writeText(output());toast('ログと通信量をコピーしました');}catch{const t=document.createElement('textarea');t.value=output();t.style.cssText='position:fixed;left:10px;bottom:10px;width:90vw;height:25vh;z-index:999';document.body.append(t);t.select();try{if(document.execCommand('copy')){toast('コピーしました');t.remove();return;}}catch{}toast('コピーが制限されています。「JSON保存」を使うか、選択中のテキストをコピーしてください');t.addEventListener('blur',()=>t.remove(),{once:true});}};
 $('clear').onclick=()=>{for(const k of records.keys())suppressed.add(k);while(suppressed.size>5000)suppressed.delete(suppressed.values().next().value);records.clear();render();toast('ログ表示のみクリアしました。通信量はリセットしていません');};
-health('ログサーバーに接続中…');if(innerWidth>760)$('logs').hidden=false;setInterval(poll,2000);poll();
+health('ログサーバーに接続中…');if(innerWidth>760)$('logs').hidden=false;
+let lastLogsVisible=logsVisible();
+new MutationObserver(()=>{const visible=logsVisible();if(visible&&!lastLogsVisible){render();poll();}else queuePoll();lastLogsVisible=visible;}).observe(document.body,{attributes:true,attributeFilter:['class']});
+new MutationObserver(()=>{const visible=logsVisible();if(visible&&!lastLogsVisible){render();poll();}else queuePoll();lastLogsVisible=visible;}).observe($('logs'),{attributes:true,attributeFilter:['hidden']});
+document.addEventListener('visibilitychange',()=>{lastLogsVisible=logsVisible();if(document.hidden)queuePoll();else poll();});
+poll();
 if(window.__SITEPORT_INITIAL_URL__)open(window.__SITEPORT_INITIAL_URL__);
 })();
