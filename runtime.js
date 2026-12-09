@@ -328,12 +328,24 @@ const logicalDocument=new Proxy({}, {get(t,k){
 const wrapPageFunction=fn=>new Proxy(fn,{apply(target,receiver,args){const result=Reflect.apply(target,receiver,args);return result===window?logicalWindow:result===document?logicalDocument:result;}});
 const pageFunction=new Proxy(Function,{apply(target,receiver,args){return wrapPageFunction(Reflect.apply(target,receiver,args));},construct(target,args){return wrapPageFunction(Reflect.construct(target,args));}});
 logicalWindow=new Proxy({}, {get(t,k){
+ // defineProperty may create a frozen global (Monaco's vscodeWindowId).
+ // Such properties must exist on this Proxy's actual target, and every
+ // reflection/read trap must honor them to satisfy native Proxy invariants.
+ const own=Reflect.getOwnPropertyDescriptor(t,k);
+ if(own&&!own.configurable&&('value' in own?!own.writable:own.get===undefined))return 'value' in own?own.value:undefined;
  if(['window','self','globalThis'].includes(k))return logicalWindow;
  if(k==='location')return logicalLocation;if(k==='document')return logicalDocument;if(k==='Function')return pageFunction;
  if(k==='parent')return pageAncestor();if(k==='top')return pageAncestor(true);
  if(k==='origin')return new URL(page).origin;
  return pageMethod(Reflect.get(window,k,window),window);
-},set(t,k,v){if(k==='location'){location.assign(route(v));return true;}return Reflect.set(window,k,v,window);},has(t,k){return k in window;},ownKeys(){return Reflect.ownKeys(window);},getOwnPropertyDescriptor(t,k){const d=Reflect.getOwnPropertyDescriptor(window,k);return d?{configurable:true,enumerable:d.enumerable,writable:true,value:logicalWindow[k]}:undefined;},getPrototypeOf(){return Reflect.getPrototypeOf(window);}});
+},set(t,k,v){if(k==='location'){location.assign(route(v));return true;}if(Reflect.getOwnPropertyDescriptor(t,k)&&!Reflect.set(t,k,v,t))return false;return Reflect.set(window,k,v,window);},has(t,k){return k in t||k in window;},ownKeys(t){return [...new Set([...Reflect.ownKeys(window),...Reflect.ownKeys(t)])];},getOwnPropertyDescriptor(t,k){const own=Reflect.getOwnPropertyDescriptor(t,k);if(own){const current=Reflect.getOwnPropertyDescriptor(window,k);if(current)Reflect.defineProperty(t,k,current);return Reflect.getOwnPropertyDescriptor(t,k);}const d=Reflect.getOwnPropertyDescriptor(window,k);return d?{configurable:true,enumerable:d.enumerable,writable:true,value:logicalWindow[k]}:undefined;},defineProperty(t,k,d){
+ // Mirror real globals for unaliased scripts, then retain the completed
+ // descriptor on the target: a successful non-configurable definition may
+ // never be reported only on some other object.
+ if(!Reflect.defineProperty(window,k,d))return false;
+ const complete=Reflect.getOwnPropertyDescriptor(window,k);
+ return complete.configurable||Reflect.defineProperty(t,k,complete);
+},deleteProperty(t,k){if(!Reflect.deleteProperty(window,k))return false;return Reflect.deleteProperty(t,k);},getPrototypeOf(){return Reflect.getPrototypeOf(window);}});
 Object.defineProperty(window,'__SITEPORT_PAGE_WINDOW__',{configurable:true,value:logicalWindow});
 // URL-only adapters sometimes obtain their Window through document.defaultView.
 // Keep a native Document and all ordinary globals; only this explicit read

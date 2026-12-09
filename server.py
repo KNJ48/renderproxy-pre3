@@ -820,6 +820,20 @@ JS_TWO_CHAR_OPERATORS = frozenset(('?.','=>','&&','||','??','==','!=','++','--',
 CSS_TOKEN_START = re.compile(r'''/\*|['"]|@import|url\(''', re.I)
 
 
+def js_module_candidate(text, dynamic_router=False, logical_meta=False):
+    # Every alternative starts with a literal import/from. str.find scans
+    # long nonmatching bundles in C before applying the *same* anchored regex
+    # at every possible start; no syntax or Unicode whitespace is guessed.
+    for word in ('import','from'):
+        pos=text.find(word)
+        while pos>=0:
+            if (JS_MODULE_CANDIDATE.match(text,pos) or
+                    word=='import' and (dynamic_router and JS_DYNAMIC_CANDIDATE.match(text,pos) or
+                                        logical_meta and JS_META_CANDIDATE.match(text,pos))):return True
+            pos=text.find(word,pos+len(word))
+    return False
+
+
 def module_specifiers_rewrite(text, base, sid='', dynamic_router=False, logical_meta=False):
     """Route module dependency syntax without guessing ordinary JS data.
     Computed arguments retain their complete expression/evaluation; only the
@@ -827,7 +841,7 @@ def module_specifiers_rewrite(text, base, sid='', dynamic_router=False, logical_
     """
     # No possible module syntax: do not scan megabytes of classic source.
     # False positives only cost time; this cannot omit a form handled below.
-    if not (JS_MODULE_CANDIDATE.search(text) or dynamic_router and JS_DYNAMIC_CANDIDATE.search(text) or logical_meta and JS_META_CANDIDATE.search(text)):return text
+    if not js_module_candidate(text,dynamic_router,logical_meta):return text
     # import.meta is mutable. Never turn an application-written property into
     # a string-literal assignment; ambiguous modules retain native identity.
     if logical_meta and re.search(r'(?:\bdelete\s+|\+\+|--)\s*import\s*\.\s*meta\s*\.\s*url|import\s*\.\s*meta\s*\.\s*url\s*(?:=(?!=)|(?:\*\*|&&|\|\||\?\?|[+*/%&|^-])=|\+\+|--)',text):logical_meta=False
@@ -1161,7 +1175,7 @@ class Handler(BaseHTTPRequestHandler):
         # Do not put query strings, cookies or authorization values in stdout.
         pass
 
-    def reply(self, status, data=b'', ct='text/plain; charset=utf-8', headers=(), cache='no-store'):
+    def reply(self, status, data=b'', ct='text/plain; charset=utf-8', headers=(), cache='no-store', source_gzip=None):
         extra = list(headers)
         etag = None
         digest = None
@@ -1176,7 +1190,10 @@ class Handler(BaseHTTPRequestHandler):
             # Content digest isolates session-rewritten JS; never cache no-store
             # (auth/API/HTML) bodies or responses that set cookies.
             factory = lambda: gzip.compress(data, compresslevel=5, mtime=0)
-            zipped = ENCODING_CACHE.get((digest,5),factory) if digest is not None and not any(k.lower()=='set-cookie' for k,_ in extra) else factory()
+            # A fully validated upstream gzip member can be relayed when the
+            # final decoded bytes are unchanged. No body is cached and no
+            # rewrite is skipped; only redundant recompression is avoided.
+            zipped = source_gzip if source_gzip is not None and len(source_gzip)<len(data) else (ENCODING_CACHE.get((digest,5),factory) if digest is not None and not any(k.lower()=='set-cookie' for k,_ in extra) else factory())
             if len(zipped) < len(data):
                 data = zipped
                 extra.append(('Content-Encoding', 'gzip'))
@@ -1645,11 +1662,17 @@ class Handler(BaseHTTPRequestHandler):
             self.account('http', upstream_rx=len(data))
             if len(data) > MAX_RESPONSE: raise ValueError('Response exceeds 64 MB')
             encoding = r.getheader('Content-Encoding', '').lower()
+            source_gzip = data if encoding == 'gzip' else None
             if encoding in ('gzip', 'deflate'):
                 decoder = zlib.decompressobj(16 + zlib.MAX_WBITS if encoding == 'gzip' else zlib.MAX_WBITS)
                 data = decoder.decompress(data, MAX_RESPONSE + 1)
+                # Do not change the existing decoded-response semantics for
+                # truncated, concatenated or trailing-data streams. They are
+                # not eligible for representation reuse.
+                if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:source_gzip=None
             elif encoding not in ('', 'identity'): raise ValueError('Unsupported upstream compression: ' + encoding)
             if len(data) > MAX_RESPONSE: raise ValueError('Decoded response exceeds 64 MB')
+            source_decoded = data if source_gzip is not None else None
             if trace_id:
                 event(self.sid, {'kind': 'http-trace-response', 'url': clean_url(target), 'trace_id': trace_id,
                                  'message': '配信元の応答（書換前）。本文抜粋は入口エラーHTMLの表示テキストのみ。',
@@ -1727,7 +1750,7 @@ class Handler(BaseHTTPRequestHandler):
             browser_cache = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie')), any(k.lower() in ('authorization', 'cookie') for k in headers)) if r.status == 200 else 'no-store'
             if mirror_cookies or croxy_script or self.headers.get('Sec-Fetch-Dest') in ('worker','sharedworker'):browser_cache='no-store'
             phase=time.monotonic()
-            sent = self.reply(r.status, data, ct, extra, cache=browser_cache)
+            sent = self.reply(r.status, data, ct, extra, cache=browser_cache, source_gzip=source_gzip if source_gzip is not None and data==source_decoded else None)
             timings['encode_send']=round((time.monotonic()-phase)*1000)
             event(self.sid, {'kind': 'proxy-http', 'method': self.command, 'url': clean_url(target), 'status': self.last_status, 'type': ct, 'ms': round((time.monotonic()-start)*1000), 'bytes': sent, 'decoded_bytes': len(data), 'timings_ms': timings, 'upstream_reused': reused, **({'request_profile': access_diagnostics.profile(headers)} if access_diagnostics.enabled(target) else {})})
         finally:
