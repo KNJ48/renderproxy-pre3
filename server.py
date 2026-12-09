@@ -582,6 +582,9 @@ def css_rewrite(text, base, sid="", mapper=None):
             replacement=json.dumps(mapped,ensure_ascii=False) if text[a:a+1] in ('\"',"'") or re.search(r'''[\s'"()\\]''',mapped) else mapped
             edits.append((a,b,replacement))
     while i<n:
+        token=CSS_TOKEN_START.search(text,i)
+        if token is None:break
+        i=token.start()
         if text.startswith('/*',i):i=comment(i);continue
         if text[i] in '\'"':
             end=quoted(i)
@@ -609,8 +612,10 @@ def css_rewrite(text, base, sid="", mapper=None):
                     if not re.search(r'(?<!\\)[\s\'"(]',raw):change(a,b,raw)
                     i=end+1;continue
         i+=1
-    for a,b,value in reversed(edits):text=text[:a]+value+text[b:]
-    return text
+    if not edits:return text
+    chunks=[];end=0
+    for a,b,value in edits:chunks.extend((text[end:a],value));end=b
+    chunks.append(text[end:]);return ''.join(chunks)
 
 def srcset_rewrite(value, mapper):
     out=[];i=0
@@ -806,11 +811,23 @@ def import_argument_end(text, start):
     return None
 
 
+JS_IDENTIFIER = re.compile(r'[\w$]+')
+JS_WHITESPACE = re.compile(r'\s+')
+JS_MODULE_CANDIDATE = re.compile(r'''(?:(?:import|from)\s*|import\s*\(\s*)['"`](?:https?://|/|\.\.?/)''')
+JS_DYNAMIC_CANDIDATE = re.compile(r'import\s*\(')
+JS_META_CANDIDATE = re.compile(r'import\s*\.\s*meta\s*\.\s*url')
+JS_TWO_CHAR_OPERATORS = frozenset(('?.','=>','&&','||','??','==','!=','++','--','+=','-=','*=','/='))
+CSS_TOKEN_START = re.compile(r'''/\*|['"]|@import|url\(''', re.I)
+
+
 def module_specifiers_rewrite(text, base, sid='', dynamic_router=False, logical_meta=False):
     """Route module dependency syntax without guessing ordinary JS data.
     Computed arguments retain their complete expression/evaluation; only the
     resolved destination crosses the explicit import-routing boundary.
     """
+    # No possible module syntax: do not scan megabytes of classic source.
+    # False positives only cost time; this cannot omit a form handled below.
+    if not (JS_MODULE_CANDIDATE.search(text) or dynamic_router and JS_DYNAMIC_CANDIDATE.search(text) or logical_meta and JS_META_CANDIDATE.search(text)):return text
     # import.meta is mutable. Never turn an application-written property into
     # a string-literal assignment; ambiguous modules retain native identity.
     if logical_meta and re.search(r'(?:\bdelete\s+|\+\+|--)\s*import\s*\.\s*meta\s*\.\s*url|import\s*\.\s*meta\s*\.\s*url\s*(?:=(?!=)|(?:\*\*|&&|\|\||\?\?|[+*/%&|^-])=|\+\+|--)',text):logical_meta=False
@@ -819,7 +836,7 @@ def module_specifiers_rewrite(text, base, sid='', dynamic_router=False, logical_
     while i<n:
         start=i;c=text[i]
         if c.isspace():
-            i+=1;out.append(c);continue
+            i=JS_WHITESPACE.match(text,i).end();out.append(text[start:i]);continue
         if text.startswith('//',i):
             end=text.find('\n',i);i=n if end<0 else end;out.append(text[start:i]);continue
         if text.startswith('/*',i):
@@ -845,8 +862,7 @@ def module_specifiers_rewrite(text, base, sid='', dynamic_router=False, logical_
                 j+=1
             if i!=start:out.append(text[start:i]);last='literal';continue
         if c.isalpha() or c in '_$':
-            i+=1
-            while i<n and (text[i].isalnum() or text[i] in '_$'):i+=1
+            i=JS_IDENTIFIER.match(text,i).end()
             token=text[start:i]
             if logical_meta and token=='import' and last not in ('.','?.','#'):
                 meta=re.match(r'import\s*\.\s*meta\s*\.\s*url(?![\w$])',text[start:])
@@ -868,7 +884,7 @@ def module_specifiers_rewrite(text, base, sid='', dynamic_router=False, logical_
                     i=start+match.end();last='literal';continue
             out.append(token)
             last=token;continue
-        operator=next((v for v in ('?.','=>','&&','||','??','==','!=','++','--','+=','-=','*=','/=') if text.startswith(v,i)),c)
+        pair=text[i:i+2];operator=pair if pair in JS_TWO_CHAR_OPERATORS else c
         out.append(operator);i+=len(operator);last=operator
     return ''.join(out)
 
