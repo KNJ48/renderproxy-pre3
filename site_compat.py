@@ -14,6 +14,7 @@ def logical_window_modules(url):
 
 # The same narrow URL-read adapter is enabled only for validated SPA families.
 # It changes neither arbitrary Window members nor application data strings.
-URL_IDENTITY_HOSTS=frozenset({'www.twitch.tv','twitch.tv','assets.twitch.tv','www.openstreetmap.org','openstreetmap.org','squoosh.app','mermaid.live','markmap.js.org'})
+URL_IDENTITY_HOSTS=frozenset({'www.twitch.tv','twitch.tv','assets.twitch.tv','www.openstreetmap.org','openstreetmap.org','squoosh.app','mermaid.live','markmap.js.org','github.com','github.githubassets.com','www.nicovideo.jp','nicovideo.jp','embed.nicovideo.jp','assets.embed.res.nimg.jp'})
 def url_identity_scripts(url):
-    return (urlsplit(url).hostname or '').lower() in URL_IDENTITY_HOSTS
+    p=urlsplit(url)
+    return (p.hostname or '').lower() in URL_IDENTITY_HOSTS or ((p.hostname or '').lower()=='resource.video.nimg.jp' and p.path.startswith('/web/scripts/nvpc'))

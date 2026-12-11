@@ -130,22 +130,40 @@ async function store(info,response){
  await metadata(cache);
  await cache.put(info.key,new Response(bytes,{status:200,headers:h}));await trim(cache,info,bytes.byteLength);
 }
-self.addEventListener('fetch',event=>{
- const info=asset(event.request);if(!info)return;
- event.respondWith((async()=>{
+async function cachedFetch(request,event){
+ const info=asset(request);
+ // Explicitly carry the client's referrer when rebuilding a SW request.
+ // Otherwise Chromium may substitute this worker's script URL on fetch().
+ // The inherited referrerPolicy still controls omission/origin-only delivery.
+ if(new URL(request.url).origin===self.location.origin){const h=new Headers(request.headers);h.set('X-SitePort-Fetch-Dest',request.destination||'empty');request=new Request(request,{headers:h,referrer:request.referrer,...(request.mode==='no-cors'?{mode:'same-origin'}:{})});}
+ if(!info)return fetch(request);
+ return (async()=>{
   let cache,hit;
   try{cache=await caches.open(NAME);hit=await cache.match(info.key);if(hit&&fresh(hit)){cacheHits++;return restored(hit,info.sid);};}catch{}
-  let request=event.request;
+  let requestCopy=request;
   if(hit?.headers.get('ETag')&&hit.headers.get('X-SitePort-Cache-Session')===info.sid){
    const headers=new Headers(request.headers);headers.set('If-None-Match',hit.headers.get('ETag'));
-   request=new Request(request,{headers,cache:'no-store'});
+   requestCopy=new Request(request,{headers,cache:'no-store',referrer:request.referrer});
   }
-  const response=await fetch(request);
+  const response=await fetch(requestCopy);
   if(response.status===304&&hit){cacheHits++;return restored(hit,info.sid);}
   const copy=response.clone();writes=writes.catch(()=>{}).then(()=>store(info,copy)).catch(()=>{});
   event.waitUntil(writes);
   return response;
- })());
+ })();
+}
+
+importScripts('/__up/code-capture-sw.js');
+self.addEventListener('fetch',event=>{
+ let ticket=null,save=Promise.resolve();
+ const task=(async()=>{
+  await self.SitePortCodeCapture.ready;
+  ticket=self.SitePortCodeCapture.start(event);
+  try{const response=await cachedFetch(event.request,event);if(ticket)save=self.SitePortCodeCapture.save(ticket,response.clone());return response;}
+  catch(e){save=self.SitePortCodeCapture.rejected(ticket);throw e;}
+ })();
+ event.respondWith(task);
+ event.waitUntil(task.then(()=>save,()=>save));
 });
 self.addEventListener('message',event=>{
  if(event.data?.type==='siteport-cache-info')event.waitUntil((async()=>{

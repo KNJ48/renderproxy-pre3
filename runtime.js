@@ -174,6 +174,29 @@ if(typeof window==='undefined'&&typeof WorkerGlobalScope!=='undefined'&&typeof S
 const URL=window.URL; // internal routing always uses native URL semantics
 const SPB64=window.SPB64; // later diagnostic scripts must not replace this closure's wire codec
 const cfg=window.__UP_CONFIG__||{},initial=cfg.url;if(!initial)return;
+// Report actual browser clipboard denial without modifying text, permissions,
+// return values or GitHub's handler. Never claim a successful fallback copy.
+if(new URL(initial).hostname==='github.com'&&navigator.clipboard){for(const name of ['write','writeText']){const native=navigator.clipboard[name];if(typeof native!=='function')continue;try{navigator.clipboard[name]=function(...args){return Reflect.apply(native,this,args).catch(error=>{if(error?.name==='NotAllowedError')try{parent.postMessage({kind:'siteport-clipboard-denied'},location.origin);}catch{}throw error;});};}catch{}}}
+
+// A trusted first interaction closes the initial-response cohort. This only
+// informs our browser-local collector; it neither cancels nor rewrites input.
+const codeSignal=kind=>{try{navigator.serviceWorker?.controller?.postMessage({type:'siteport-code:'+kind});}catch{}};
+for(const kind of ['pointerdown','keydown'])document.addEventListener(kind,e=>{if(e.isTrusted)codeSignal('interaction');},{capture:true,once:true});
+window.addEventListener('load',()=>codeSignal('frame-loaded'),{once:true});
+// Only active captures need Resource Timing notifications. Batch them and
+// de-duplicate URLs; the network capture itself still records every response.
+try{const worker=navigator.serviceWorker?.controller;if(worker){
+ const channel=new MessageChannel();let handshake=setTimeout(()=>channel.port1.close(),5000);
+ channel.port1.onmessage=e=>{clearTimeout(handshake);channel.port1.close();if(!e.data?.active)return;
+  const pending=new Map(),reported=new Set();let timer;
+  const flush=()=>{timer=null;if(pending.size){worker.postMessage({type:'siteport-code:resources',urls:[...pending.values()]});pending.clear();}};
+  const observer=new PerformanceObserver(list=>{for(const entry of list.getEntries()){if(entry.entryType!=='resource'||reported.has(entry.name))continue;reported.add(entry.name);pending.set(entry.name,{url:entry.name,type:entry.initiatorType});}if(pending.size&&!timer)timer=setTimeout(flush,200);});
+  const close=()=>{observer.disconnect();clearTimeout(timer);pending.clear();};
+  observer.observe({type:'resource',buffered:true});navigator.serviceWorker.addEventListener('message',event=>{if(event.data?.type==='siteport-code:closed')close();});setTimeout(close,180000);
+ };worker.postMessage({type:'siteport-code:observe'},[channel.port2]);
+}}catch{}
+
+
 const origin=location.origin,scope=cfg.session?'/s/'+cfg.session:'';
 const strip=p=>p.replace(/^\/s\/[A-Za-z0-9_-]{20,80}(?=\/)/,'');
 const unroute=value=>{try{const u=new URL(SPB64.unpack(String(value)),location.href),p=strip(u.pathname);if(u.origin===origin){const m=p.match(/^\/p\/(https?)\/([^/]+)(\/.*)?$/);if(m)return m[1]+'://'+m[2]+(m[3]||'/')+u.search+u.hash;}}catch{}return null;};
@@ -297,11 +320,14 @@ has(t,k){return k in location;},ownKeys(){return Reflect.ownKeys(location);},
 getOwnPropertyDescriptor(t,k){const d=Reflect.getOwnPropertyDescriptor(location,k);return d?{configurable:true,enumerable:d.enumerable,writable:true,value:logicalLocation[k]}:undefined;}});
 Object.defineProperty(window,'__SITEPORT_PAGE_LOCATION__',{configurable:true,value:logicalLocation});
 const boundPageMethods=new WeakMap();
-function pageMethod(value,receiver){
+function pageMethod(value,receiver,key){
  // Error/reporting SDKs wrap native methods in ordinary functions with a
  // .prototype. That does not make addEventListener a constructor: retain its
  // real Window/Document receiver through those wrappers too.
  if(typeof value!=='function')return value;
+ // SDKs may rename/wrap Date (and other constructor globals). The property
+ // name, unlike function.name, remains stable; binding drops Date.now/UTC.
+ if(receiver===window&&typeof key==='string'&&/^[A-Z]/.test(key))return value;
  // Property-assigned anonymous classes can have an empty name. Binding them
  // removes .prototype and breaks `class Child extends self.Base`. Class
  // prototype descriptors are non-writable (also through transparent proxies).
@@ -337,7 +363,7 @@ logicalWindow=new Proxy({}, {get(t,k){
  if(k==='location')return logicalLocation;if(k==='document')return logicalDocument;if(k==='Function')return pageFunction;
  if(k==='parent')return pageAncestor();if(k==='top')return pageAncestor(true);
  if(k==='origin')return new URL(page).origin;
- return pageMethod(Reflect.get(window,k,window),window);
+ return pageMethod(Reflect.get(window,k,window),window,k);
 },set(t,k,v){if(k==='location'){location.assign(route(v));return true;}if(Reflect.getOwnPropertyDescriptor(t,k)&&!Reflect.set(t,k,v,t))return false;return Reflect.set(window,k,v,window);},has(t,k){return k in t||k in window;},ownKeys(t){return [...new Set([...Reflect.ownKeys(window),...Reflect.ownKeys(t)])];},getOwnPropertyDescriptor(t,k){const own=Reflect.getOwnPropertyDescriptor(t,k);if(own){const current=Reflect.getOwnPropertyDescriptor(window,k);if(current)Reflect.defineProperty(t,k,current);return Reflect.getOwnPropertyDescriptor(t,k);}const d=Reflect.getOwnPropertyDescriptor(window,k);return d?{configurable:true,enumerable:d.enumerable,writable:true,value:logicalWindow[k]}:undefined;},defineProperty(t,k,d){
  // Mirror real globals for unaliased scripts, then retain the completed
  // descriptor on the target: a successful non-configurable definition may
@@ -352,7 +378,7 @@ Object.defineProperty(window,'__SITEPORT_PAGE_WINDOW__',{configurable:true,value
 // boundary gets a location facade. No page-wide Window/Function replacement.
 const urlWindow=new Proxy({}, {get(t,k){
  if(k==='location')return logicalLocation;
- return pageMethod(Reflect.get(window,k,window),window);
+ return pageMethod(Reflect.get(window,k,window),window,k);
 },set(t,k,v){if(k==='location'){location.assign(route(v));return true;}return Reflect.set(window,k,v,window);}});
 Object.defineProperty(window,'__SITEPORT_URL_WINDOW__',{configurable:true,value:urlWindow});
 

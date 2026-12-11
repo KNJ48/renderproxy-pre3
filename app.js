@@ -52,8 +52,29 @@ var SPB64=(()=>{
 'use strict';
 const $=id=>document.getElementById(id),sid=window.__SITEPORT_SESSION__,scope='/s/'+sid;
 const managementFetch=window.fetch.bind(window);
+
+// Compress only SitePort's own event uploads. Website requests are untouched.
+// Plain JSON remains the fallback for older browsers/intermediaries.
+async function sendLogBody(fetcher,url,body,signal){
+ const plain={method:'POST',headers:{'Content-Type':'application/json'},body,signal};
+ let zipped=null;
+ if(new TextEncoder().encode(body).length>=1024&&typeof CompressionStream!=='undefined')try{
+  const bytes=await new Response(new Blob([body]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+  if(bytes.byteLength<new TextEncoder().encode(body).length)zipped=bytes;
+ }catch{}
+ if(!zipped)return fetcher(url,plain);
+ const response=await fetcher(url,{...plain,body:zipped,headers:{...plain.headers,'Content-Encoding':'gzip'}});
+ // Retry only the private event receiver on an explicit format rejection.
+ // Never retry arbitrary target POSTs or retry after ambiguous network errors.
+ if(response.status===400||response.status===415){response.body?.cancel().catch(()=>{});return fetcher(url,plain);}
+ return response;
+}
+
 let current='',polling=false,cursor=0,epoch='',stats=null,serverStats=null,meterInfo=null,siteStats=null,sessionMeterGroups={},toastTimer,localSequence=0;
 let cacheReady=Promise.resolve(),cacheBusy=false;
+if(window.top!==window){$('previewNotice').hidden=false;$('openManagement').href=location.href;}
+window.addEventListener('message',e=>{if(e.source!==$('page').contentWindow||e.data?.kind!=='siteport-clipboard-denied')return;$('previewNotice').hidden=false;$('openManagement').href=location.href;$('clipboardNotice').textContent=' クリップボードへの書き込みをブラウザが拒否しました。外側プレビューの権限を確認するか、別タブで再試行してください。';});
+const codeExport=new window.SitePortInitialCodeExport({frame:$('page'),button:$('codeDownload'),status:$('codeState'),sid,auto:window.__SITEPORT_CODE_AUTO__});
 let pollTimer=null;
 function logsVisible(){return !document.hidden&&!document.documentElement.classList.contains('direct-view')&&!document.body.classList.contains('game-full')&&!$('logs').hidden;}
 function pollDelay(){if(document.hidden)return 60000;if(document.documentElement.classList.contains('direct-view')||document.body.classList.contains('game-full'))return 20000;return logsVisible()?2000:8000;}
@@ -63,7 +84,8 @@ function cacheMessage(type){return new Promise((resolve,reject)=>{const worker=n
 async function cacheInfo(){if(cacheBusy||!navigator.serviceWorker?.controller)return;cacheBusy=true;try{const d=await cacheMessage('siteport-cache-info');$('cacheStatus').textContent='PC保存：'+d.items+' 素材 / '+size(d.bytes)+'（上限128 MB）';}catch{}finally{cacheBusy=false;}}
 if(window.isSecureContext&&'serviceWorker' in navigator){
  cacheReady=(async()=>{try{
-  await navigator.serviceWorker.register('/siteport-cache-sw.js',{scope:'/',updateViaCache:'none'});
+  const registration=await navigator.serviceWorker.register('/siteport-cache-sw.js',{scope:'/',updateViaCache:'none'});
+  const installing=registration.installing||registration.waiting;if(installing)await Promise.race([new Promise(resolve=>{const changed=()=>{if(['activated','redundant'].includes(installing.state)){installing.removeEventListener('statechange',changed);resolve();}};installing.addEventListener('statechange',changed);changed();}),new Promise(resolve=>setTimeout(resolve,8000))]);
   await Promise.race([navigator.serviceWorker.ready,new Promise((_,reject)=>setTimeout(()=>reject(Error('起動待ち')),6000))]);
   if(!navigator.serviceWorker.controller)await new Promise(resolve=>{const done=()=>{clearTimeout(timer);navigator.serviceWorker.removeEventListener('controllerchange',done);resolve();};const timer=setTimeout(done,3000);navigator.serviceWorker.addEventListener('controllerchange',done);});
   if(!navigator.serviceWorker.controller)throw Error('再読み込み後に有効');
@@ -105,6 +127,7 @@ async function open(value){let u;try{value=value.trim();if(!/^https?:\/\//i.test
  if(tab)try{tab.opener=null;}catch{}
  await cacheReady;
  const sequence=await prepareLoadMeter(u.href);if(sequence===null||sequence!==loadSequence){tab?.close();return;}
+ if(!await codeExport.begin(u.href)){tab?.close();return;}
  if(standalone){
   tab.location.replace(navigationURL(u.href));current=u.href;$('url').value=current;$('standalone').disabled=false;
   $('page').src='about:blank';$('page').hidden=true;$('home').hidden=false;
@@ -129,11 +152,12 @@ $('linkbtn').onclick=()=>{
 };
 $('linkClose').onclick=()=>$('linkDialog').close();
 $('address').onsubmit=e=>{e.preventDefault();open($('url').value);};document.querySelectorAll('[data-url]').forEach(b=>b.onclick=()=>open(b.dataset.url));
-$('homebtn').onclick=()=>{leaveFullscreen();$('fullscreen').disabled=true;$('standalone').disabled=true;$('page').src='about:blank';$('page').hidden=true;$('home').hidden=false;current='';loadSequence++;loadVisit=null;siteStats=null;renderSiteMeter();$('status').textContent='準備完了 · URLを入力してください';};
+$('homebtn').onclick=()=>{codeExport.cancel();leaveFullscreen();$('fullscreen').disabled=true;$('standalone').disabled=true;$('page').src='about:blank';$('page').hidden=true;$('home').hidden=false;current='';loadSequence++;loadVisit=null;siteStats=null;renderSiteMeter();$('status').textContent='準備完了 · URLを入力してください';};
 $('reload').onclick=async()=>{if(!current)return;const target=current,sequence=await prepareLoadMeter(target);if(sequence===null||sequence!==loadSequence)return;
+ await codeExport.begin(target);
  try{const r=await fetch(scope+'/__up/page-open',{method:'POST',cache:'no-store'});if(!r.ok){const text=await r.text();if(!$('page').hasAttribute('srcdoc'))try{$('page').dataset.reloadRestore=$('page').contentWindow.location.href;}catch{}$('page').srcdoc='<meta charset="utf-8"><pre>'+text.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))+'</pre>';poll();return;}
  if($('page').hasAttribute('srcdoc')){if($('page').dataset.reloadRestore)$('page').src=$('page').dataset.reloadRestore;$('page').removeAttribute('srcdoc');delete $('page').dataset.reloadRestore;}else $('page').contentWindow.location.reload();}catch{toast('再読み込みを開始できませんでした。もう一度お試しください');}};
-$('page').addEventListener('load',()=>{if(current)$('status').textContent='ページ応答あり · '+current;poll();});
+$('page').addEventListener('load',()=>{codeExport.loaded();if(current)$('status').textContent='ページ応答あり · '+current;poll();});
 $('logbtn').onclick=()=>{$('logs').hidden=!$('logs').hidden;render();poll();};$('closelog').onclick=()=>$('logs').hidden=true;$('filter').oninput=render;$('refreshlog').onclick=()=>poll();
 window.addEventListener('message',e=>{
  if(e.origin!==location.origin)return;
@@ -144,7 +168,7 @@ window.addEventListener('message',e=>{
   for(let i=0;i<queue.length&&i<64;i++){const w=queue[i];if(w===e.source){belongs=true;break;}try{for(let j=0;j<w.frames.length&&queue.length<64;j++)queue.push(w.frames[j]);}catch{}}
   if(!belongs)return;
   const body=JSON.stringify(e.data.batch);if(new TextEncoder().encode(body).length>262144)return;
-  managementFetch(scope+'/__up/events',{method:'POST',headers:{'Content-Type':'application/json'},body,signal:AbortSignal.timeout(6000)})
+  sendLogBody(managementFetch,scope+'/__up/events',body,AbortSignal.timeout(6000))
    .then(r=>{e.ports[0]?.postMessage({status:r.status});}).catch(()=>{try{e.ports[0]?.postMessage({status:503});}catch{}});
   return;
  }

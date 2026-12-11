@@ -72,6 +72,14 @@ def decode_link(path):
     except (ValueError,UnicodeError):return None
 
 
+def code_entry(path):
+    """Only entry links consume &code; destination query strings stay encoded."""
+    p=U.urlsplit(path);suffix=p.path.endswith('&code')
+    initial=decode_link(p.path[:-5] if suffix else p.path)
+    flag=U.parse_qs(p.query,keep_blank_values=True).get('code',[])
+    return initial,bool(initial and (suffix or any(v in ('','1','true') for v in flag)))
+
+
 def new_stats():
     return {'started_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             'http': dict(client_rx=0, client_tx=0, upstream_rx=0, upstream_tx=0, requests=0, suppressed=0),
@@ -337,12 +345,35 @@ def accepts_gzip(header):
     return values.get('gzip', values.get('*', 0)) > 0
 
 
-def public_browser_cache(target, ct, cache_control, set_cookie=False, authorized=False):
+def decode_event_body(data, encoding=''):
+    """Accept plain or one complete gzip member, bounded after decompression."""
+    if not 0 < len(data) <= 262144:raise ValueError('Invalid log size')
+    encoding=encoding.strip().lower()
+    if encoding in ('','identity'):return data
+    if encoding!='gzip':raise ValueError('Unsupported log encoding')
+    try:
+        decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+        body=decoder.decompress(data,262145)
+    except zlib.error:raise ValueError('Invalid compressed log') from None
+    if len(body)>262144 or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise ValueError('Invalid compressed log size or framing')
+    return body
+
+
+def public_browser_cache(target, ct, cache_control, set_cookie=False, authorized=False, vary=''):
     """Browser-private cache only; honor upstream no-store/private directives."""
     cc = cache_control.lower()
     path = U.urlsplit(target).path
     static = bool(ASSET_RE.search(path) or re.search(r'\.(?:js|css|mp4|mp3)$', path, re.I))
-    if not static or set_cookie or authorized or any(x in cc for x in ('no-store', 'private', 'no-cache')) or ('public' not in cc and U.urlsplit(target).hostname != 'cdn.minefun.io'):
+    # A named JSON/glTF asset with an explicit upstream freshness lifetime is
+    # cacheable just like JS. Never infer freshness for ordinary JSON APIs.
+    mime = ct.split(';',1)[0].strip().lower()
+    static = static or bool(re.search(r'\.(?:json|gltf)$', path, re.I) and (mime=='application/json' or mime.endswith('+json')))
+    # The upstream sees logical Origin/Cookie headers, not the collapsed proxy
+    # origin. Unknown Vary dimensions must not be cached in this browser path.
+    if any(v.strip().lower() not in ('','accept','accept-language','accept-encoding') for v in (vary or '').split(',')):
+        return 'no-store'
+    if not static or set_cookie or authorized or any(x in cc for x in ('no-store', 'private', 'no-cache')):
         return 'no-store'
     age = re.search(r'(?:^|[,\s])max-age\s*=\s*(\d+)', cc)
     if not age: return 'no-store'
@@ -1184,7 +1215,8 @@ class Handler(BaseHTTPRequestHandler):
             etag = 'W/"sp2-' + digest[:24] + '"'
             if etag in [part.strip() for part in self.headers.get('If-None-Match', '').split(',')]:
                 status, data = 304, b''
-        compressible = ct.lower().startswith(('text/', 'application/javascript', 'application/json', 'application/xml', 'image/svg+xml', 'application/wasm'))
+        mime = ct.split(';',1)[0].strip().lower()
+        compressible = mime.startswith(('text/', 'application/javascript', 'application/json', 'application/xml', 'image/svg+xml', 'application/wasm')) or mime.endswith(('+json','+xml'))
         if status not in (204, 304) and len(data) >= 1024 and compressible and accepts_gzip(self.headers.get('Accept-Encoding')) and not self.headers.get('Range') and status != 206:
             # Reuse only deterministic encodings of already cache-eligible bytes.
             # Content digest isolates session-rewritten JS; never cache no-store
@@ -1222,7 +1254,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         return sent
 
-    def relay_binary(self, response, target, ct):
+    def relay_binary(self, response, target, ct, browser_cache='no-store'):
         """Forward non-rewritten, non-cacheable bytes without buffering to EOF.
 
         Unknown lengths use chunk framing: a limit/disconnect never becomes a
@@ -1237,7 +1269,7 @@ class Handler(BaseHTTPRequestHandler):
             if length>remaining:LIMITER.reserve(self.rate_key,length)
         self.send_response(response.status)
         self.send_header('Content-Type',ct)
-        self.send_header('Cache-Control','no-store')
+        self.send_header('Cache-Control',browser_cache)
         self.send_header('Connection','close')
         self.send_header('X-SitePort-Server-ID',SERVER_ID)
         self.send_header('Referrer-Policy','same-origin')
@@ -1350,29 +1382,36 @@ class Handler(BaseHTTPRequestHandler):
         if not base: raise ValueError('Use the URL bar on the home page')
         return safe_url(U.urljoin(base, self.path))
 
-    def home(self, initial=''):
+    def home(self, initial='', auto_code=False):
         text=(ROOT / 'index.html').read_text(encoding='utf-8')
         if initial:
             text=text.replace('<html lang="ja">', '<html lang="ja" class="direct-view">', 1)
+        text=text.replace('__SITEPORT_CODE_AUTO_JSON__',json.dumps(auto_code))
         text=text.replace('__SITEPORT_SESSION_JSON__',json.dumps(self.sid)).replace('__SITEPORT_INITIAL_URL_JSON__',json.dumps(initial,ensure_ascii=True).replace('<','\\u003c'))
         self.reply(200,text.encode('utf-8'),'text/html; charset=utf-8',[('Set-Cookie','__up_session='+self.sid+'; Path=/; HttpOnly; SameSite=Lax')])
 
     def handle_request(self):
+        # Fetch from our service worker otherwise changes Sec-Fetch-Dest to
+        # empty, which makes navigation HTML look like fetch/XHR application data.
+        dest=self.headers.get('X-SitePort-Fetch-Dest')
+        if dest in ('empty','document','iframe','script','style','worker','sharedworker','serviceworker','image','font','audio','video','manifest','track','object','embed','report','xslt'):
+            if 'Sec-Fetch-Dest' in self.headers:del self.headers['Sec-Fetch-Dest']
+            self.headers['Sec-Fetch-Dest']=dest
         self.rate_key=client_ip(self.client_address[0],self.headers.get('X-Forwarded-For',''),TRUST_PROXY)
         self.session()
         path = U.urlsplit(self.path).path
         if path == '/':
             self.home()
             return
-        initial=decode_link(self.path)
+        initial,auto_code=code_entry(self.path)
         if initial:
-            self.home(initial)
+            self.home(initial,auto_code)
             return
         if path == '/siteport-cache-sw.js':
             self.reply(200, (ROOT / 'cache-sw.js').read_bytes(), 'text/javascript; charset=utf-8', [('Service-Worker-Allowed', '/')])
             return
-        if path in ('/__up/runtime.js', '/__up/diagnostics.js', '/__up/app.js', '/__up/chatgpt-cookies.js', '/__up/compat-globals.js'):
-            self.reply(200, (ROOT / path.rsplit('/', 1)[-1]).read_bytes(), 'text/javascript; charset=utf-8')
+        if path in ('/__up/runtime.js', '/__up/diagnostics.js', '/__up/app.js', '/__up/chatgpt-cookies.js', '/__up/compat-globals.js', '/__up/code-export.js', '/__up/code-capture-sw.js'):
+            self.reply(200, (ROOT / path.rsplit('/', 1)[-1]).read_bytes(), 'text/javascript; charset=utf-8', cache='private, max-age=0, must-revalidate' if self.command in ('GET','HEAD') else 'no-store')
             return
         if path.startswith('/__up/navigate/'):
             encoded=path[len('/__up/navigate/'):]
@@ -1394,7 +1433,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/__up/events' and self.command == 'POST':
             length = int(self.headers.get('Content-Length', '0'))
             if not 0 < length <= 262144: raise ValueError('Invalid log size')
-            batch = json.loads(self.rfile.read(length))
+            batch = json.loads(decode_event_body(self.rfile.read(length),self.headers.get('Content-Encoding','')))
             if not isinstance(batch, list) or len(batch) > 100: raise ValueError('Invalid log batch')
             allowed = {'time', 'session', 'kind', 'url', 'status', 'ms', 'bytes', 'type', 'method', 'message', 'line', 'column', 'stack', 'tag', 'client_event_id'}
             for e in batch:
@@ -1438,11 +1477,11 @@ class Handler(BaseHTTPRequestHandler):
                            'session_site_meter': {'origin':selected_site,'scope':'session-destination-origin',
                                'stats':stats_snapshot(self.state['site_stats'][selected_site]) if selected_site in self.state.get('site_stats',{}) else None},
                            'server_stats': stats_snapshot(SERVER_STATS)}
-            self.reply(200, json.dumps(payload, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+            self.reply(200, json.dumps(payload, ensure_ascii=False, separators=(',',':')).encode(), 'application/json; charset=utf-8')
             return
         if path == '/__up/logs':
             with LOCK: data = list(self.state['events'])
-            self.reply(200, json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+            self.reply(200, json.dumps(data, ensure_ascii=False, separators=(',',':')).encode(), 'application/json; charset=utf-8')
             return
         if path.startswith('/__up/'):
             self.reply(404, b'Not found')
@@ -1653,7 +1692,7 @@ class Handler(BaseHTTPRequestHandler):
                            and hasattr(r,'read1') and (not cacheable or any(x in cc for x in ('no-store','no-cache','private'))
                                                        or content_length is None or int(content_length)>=4*1024*1024))
             if binary_stream:
-                self.relay_binary(r,target,ct)
+                self.relay_binary(r,target,ct,public_browser_cache(target,ct,cc,bool(r.getheader('Set-Cookie')),any(k.lower() in ('authorization','cookie','range') for k in headers),r.getheader('Vary','')) if r.status==200 and self.command in ('GET','HEAD') else 'no-store')
                 return
             phase=time.monotonic()
             data = r.read(MAX_RESPONSE + 1)
@@ -1735,7 +1774,7 @@ class Handler(BaseHTTPRequestHandler):
             if mirror_cookies:
                 extra.append(('X-SitePort-Browser-Cookies',cookie_bridge.encode(self.browser_cookies(target))))
             cc = r.getheader('Cache-Control', '').lower()
-            can_store = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie'))) != 'no-store' and bool(re.search(r'max-age\s*=\s*(?:[6-9]\d{2}|[1-9]\d{3,})', cc)) and not transformed and not croxy_script and cacheable and r.status == 200 and not r.getheader('Set-Cookie') and not any(x in cc for x in ('no-store', 'private', 'no-cache')) and all(x.strip().lower() in ('', 'accept', 'accept-language', 'accept-encoding') for x in r.getheader('Vary', '').split(',')) and len(data) < 4 * 1024 * 1024
+            can_store = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie'))) != 'no-store' and bool(re.search(r'max-age\s*=\s*(?:[6-9]\d{2}|[1-9]\d{3,})', cc)) and 'public' in cc and not transformed and not croxy_script and cacheable and r.status == 200 and not r.getheader('Set-Cookie') and not any(x in cc for x in ('no-store', 'private', 'no-cache')) and all(x.strip().lower() in ('', 'accept', 'accept-language', 'accept-encoding') for x in r.getheader('Vary', '').split(',')) and len(data) < 4 * 1024 * 1024
             if can_store:
                 with LOCK:
                     old = CACHE.pop(cache_key, None)
@@ -1747,7 +1786,7 @@ class Handler(BaseHTTPRequestHandler):
                         CACHE_BYTES -= len(old[3])
             if self.headers.get('Sec-Fetch-Dest') in ('document', 'iframe'):
                 self.state['last'] = target
-            browser_cache = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie')), any(k.lower() in ('authorization', 'cookie') for k in headers)) if r.status == 200 else 'no-store'
+            browser_cache = public_browser_cache(target, ct, cc, bool(r.getheader('Set-Cookie')), any(k.lower() in ('authorization', 'cookie', 'range') for k in headers),r.getheader('Vary','')) if r.status == 200 and self.command in ('GET','HEAD') else 'no-store'
             if mirror_cookies or croxy_script or self.headers.get('Sec-Fetch-Dest') in ('worker','sharedworker'):browser_cache='no-store'
             phase=time.monotonic()
             sent = self.reply(r.status, data, ct, extra, cache=browser_cache, source_gzip=source_gzip if source_gzip is not None and data==source_decoded else None)

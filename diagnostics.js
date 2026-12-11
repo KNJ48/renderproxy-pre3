@@ -56,6 +56,24 @@ const ownTransport=transport?.session===config.session?transport:null;
 const endpoint=(ownTransport?.origin||location.origin)+scope+'/__up/events', rows=[], pending=[];let sequence=0,sending=false;
 const sid=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,8);
 const nativeFetch=window.fetch.bind(window),controlFetch=ownTransport?.fetch||nativeFetch;
+
+// Compress only SitePort's own event uploads. Website requests are untouched.
+// Plain JSON remains the fallback for older browsers/intermediaries.
+async function sendLogBody(fetcher,url,body,signal){
+ const plain={method:'POST',headers:{'Content-Type':'application/json'},body,signal};
+ let zipped=null;
+ if(new TextEncoder().encode(body).length>=1024&&typeof CompressionStream!=='undefined')try{
+  const bytes=await new Response(new Blob([body]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+  if(bytes.byteLength<new TextEncoder().encode(body).length)zipped=bytes;
+ }catch{}
+ if(!zipped)return fetcher(url,plain);
+ const response=await fetcher(url,{...plain,body:zipped,headers:{...plain.headers,'Content-Encoding':'gzip'}});
+ // Retry only the private event receiver on an explicit format rejection.
+ // Never retry arbitrary target POSTs or retry after ambiguous network errors.
+ if(response.status===400||response.status===415){response.body?.cancel().catch(()=>{});return fetcher(url,plain);}
+ return response;
+}
+
 const controlBeacon=ownTransport?.beacon||navigator.sendBeacon?.bind(navigator);
 let management=null;try{if(window.top!==window&&window.top.__SITEPORT_SESSION__===config.session)management=window.top;}catch{}
 function relay(batch,signal){return new Promise((resolve,reject)=>{
@@ -69,7 +87,7 @@ function relay(batch,signal){return new Promise((resolve,reject)=>{
 function redact(s){return String(s).replace(/\/dQ\/[A-Za-z0-9_=-]+/g,'/dQ/[encoded-url]').replace(/\/[A-Za-z0-9_-]+\/bg\//g,'/[encoded-url]/bg/').replace(/\/s\/[A-Za-z0-9_-]{20,80}\//g,'/s/[session]/').replace(/\/(cA|bg)\/[A-Za-z0-9_-]{20,80}(?=\/|$|[?#])/g,'/$1/[session]');}
 function clean(u){try{let x=SPB64.url(new URL(String(u),location.href).href),p=x.pathname.replace(/^\/s\/[A-Za-z0-9_-]{20,80}(?=\/)/,'');const m=p.match(/^\/p\/(https?)\/([^/]+)(\/.*)?$/);if(x.host===location.host&&m)return m[1]+'://'+m[2]+(m[3]||'/');return redact(x.protocol==='blob:'?String(u):x.origin+x.pathname);}catch{return redact(String(u)).slice(0,500);}}
 function add(kind,url,info={}){const e={time:new Date().toISOString(),session:sid,client_event_id:sid+':'+(++sequence),kind,url:clean(url),...info};if(e.message)e.message=redact(e.message);if(e.stack)e.stack=redact(e.stack);rows.push(e);if(rows.length>2000)rows.shift();pending.push(e);if(pending.length>1500)pending.shift();try{if(parent!==window)parent.postMessage({type:'siteport:log',event:e},location.origin);}catch{}render();}
-async function flush(){if(sending||!pending.length)return;sending=true;const batch=pending.splice(0,50);const abort=new AbortController(),timeout=setTimeout(()=>abort.abort(),6000);try{const r=await (management?relay(batch,abort.signal):controlFetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(batch),signal:abort.signal}));if(!r.ok)throw Error('Log receiver HTTP '+r.status);}catch{pending.unshift(...batch);if(pending.length>1500)pending.length=1500;}finally{clearTimeout(timeout);sending=false;}}
+async function flush(){if(sending||!pending.length)return;sending=true;const batch=pending.splice(0,50);const abort=new AbortController(),timeout=setTimeout(()=>abort.abort(),6000);try{const r=await (management?relay(batch,abort.signal):sendLogBody(controlFetch,endpoint,JSON.stringify(batch),abort.signal));if(!r.ok)throw Error('Log receiver HTTP '+r.status);}catch{pending.unshift(...batch);if(pending.length>1500)pending.length=1500;}finally{clearTimeout(timeout);sending=false;}}
 setInterval(flush,2000);
 window.addEventListener('pagehide',()=>{if(!pending.length)return;const batch=pending.splice(0,100);if(management)management.postMessage({type:'siteport:events',session:config.session,batch},ownTransport?.origin||location.origin);else if(controlBeacon)controlBeacon(endpoint,new Blob([JSON.stringify(batch)],{type:'application/json'}));});
 window.fetch=async function(input,opts){const u=typeof input==='string'?input:input.url;const start=performance.now();try{const r=await nativeFetch(input,opts);add('fetch',u,{status:r.status,ms:Math.round(performance.now()-start)});return r;}catch(e){add('fetch-error',u,{message:String(e).slice(0,800)});throw e;}};
